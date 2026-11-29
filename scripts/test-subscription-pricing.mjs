@@ -24,7 +24,7 @@ function scan(usd = 900) {
   } };
 }
 
-async function fixture(initialAccounts = [], { charts = false } = {}) {
+async function fixture(initialAccounts = [], { charts = false, devices = [] } = {}) {
   let accounts = initialAccounts, changed;
   const calls = [], storage = new Map(), events = new Map();
   const { document, window: dom } = parseHTML(html);
@@ -33,9 +33,7 @@ async function fixture(initialAccounts = [], { charts = false } = {}) {
     assert.ok(node, `Unknown element ${selector}`);
     return node;
   };
-  const device = el("#usage-codex-device");
-  Object.defineProperty(device, "selectedOptions", { get: () => [device.querySelector("option")] });
-  const hooks = { noop() {}, cache: new Map(), scans: new Map(), cursorUsage: new Map(), deletedRecords: [], theme: "#123456" };
+  const hooks = { noop() {}, cache: new Map(), scans: new Map(), cursorUsage: new Map(), deletedRecords: [], devices, theme: "#123456" };
   const chartInstances = new Map(), frames = new Map();
   let frameId = 0;
   class Chart {
@@ -54,12 +52,15 @@ async function fixture(initialAccounts = [], { charts = false } = {}) {
   }
   const invoke = async (cmd, args) => {
     calls.push({ cmd, args });
-    if (cmd === "codex_usage_devices") return [];
+    if (cmd === "codex_usage_devices") return hooks.devices;
     if (cmd === "cursor_usage_deleted_list") return hooks.deletedRecords;
     if (cmd === "codex_usage_sync_get") return { sourceHome: "" };
     if (cmd === "codex_usage_sync_now") return { state: "idle" };
     if (cmd === "claude_scan_sessions") return hooks.scans.get("local-claude") || scan();
-    if (["codex_usage_query", "codex_scan_sessions"].includes(cmd)) return hooks.scans.get("local") || scan();
+    if (["codex_usage_query", "codex_scan_sessions"].includes(cmd)) {
+      const value = hooks.scans.get("local");
+      return typeof value === "function" ? value(args.deviceIds) : value || scan();
+    }
     if (["cursor_usage_fetch", "cursor_usage_slice", "opencode_usage_fetch"].includes(cmd)) {
       return { agg: hooks.cursorUsage.get(args.accountId) || scan().aggregate, syncedAt: Date.now() };
     }
@@ -124,6 +125,7 @@ async function fixture(initialAccounts = [], { charts = false } = {}) {
         : name === "onAccountsChanged" ? fn => { changed = fn; }
         : name === "getRefreshIntervalMinutes" ? () => 0
         : name === "refreshAccounts" ? async ids => { calls.push({ cmd: "refreshAccounts", ids: [...ids] }); }
+        : name === "confirmDialog" ? async dialog => { hooks.confirmation = dialog; return false; }
         : name === "syncError" ? String : hooks.noop);
     }, { context }));
   }
@@ -146,7 +148,7 @@ async function fixture(initialAccounts = [], { charts = false } = {}) {
     await tick();
   };
   return { api, el, calls, hooks, charts: chartInstances, format: modules.get("./account_format.js").namespace,
-    dispatch(type) { context.window.dispatchEvent({ type }); },
+    dispatch(type, detail) { context.window.dispatchEvent({ type, detail }); },
     flushFrames() {
       for (let count = 0; frames.size && count < 10; count++) {
         const callbacks = [...frames.values()]; frames.clear(); callbacks.forEach(callback => callback());
@@ -323,8 +325,7 @@ for (const hidden of [false, true]) {
 test("device filtering changes usage but never multiplies account monthly fees", async () => {
   const f = await fixture([account("p", "codex", "pro"), account("l", "codex", "prolite")]);
   f.api.choose(["local"]); f.api.renderLocalScan("local", scan(900), Date.now());
-  const device = f.el("#usage-codex-device");
-  device.firstElementChild.value = "device-a";
+  f.api.choose(["device:device-a"]);
   f.api.renderLocalScan("local", scan(300), Date.now());
   assert.equal(f.el("#sum-plan").textContent, "$300 · 1.0×");
 });
@@ -446,6 +447,78 @@ function usageTokens(tokens) {
   const agg = scan(tokens).aggregate;
   return { ...agg, totalTokens: tokens, models: [{ ...agg.models[0], totalTokens: tokens, inputTokens: tokens }] };
 }
+
+test("device chips filter charts and bills, preserve other sources and follow device list changes", async () => {
+  const a = "12345678a".padEnd(32, "0"), b = "12345678b".padEnd(32, "0");
+  const devices = [{ deviceId: a, name: "Desk", local: true }, { deviceId: b, name: "Desk", local: false }];
+  const cursor = { ...account("job", "cursor", "pro"), note: "Work", noteAuto: false };
+  const f = await fixture([cursor, account("gpt", "codex", "plus")], { charts: true, devices });
+  f.hooks.cursorUsage.set("job", usageTokens(10));
+  f.hooks.scans.set("local", (ids = []) => {
+    const parts = ids.length === 1 ? [[ids[0], ids[0] === a ? 150 : 250]] : [[a, 100], [b, 200], [null, 50]];
+    return { ...scan(), aggregate: usageTokens(parts.reduce((sum, [, n]) => sum + n, 0)),
+      deviceBreakdown: parts.map(([deviceId, n]) => ({ deviceId, ...usageTokens(n) })) };
+  });
+  f.api.choose();
+  const chips = () => [...f.el("#usage-sources").children];
+  const chip = label => chips().find(btn => btn.textContent.includes(label));
+  const click = async label => { assert.ok(chip(label), label); chip(label).click(); await tick(); };
+  const pressed = label => chip(label).getAttribute("aria-pressed");
+  await click("12345678a");
+  assert.match(chip("12345678a").textContent, /本机/);
+  assert.equal(f.el("#sum-tokens").textContent, "150");
+  assert.equal(f.el("#usage-codex-clear").hidden, false);
+  f.el("#usage-codex-clear").click();
+  assert.match(f.hooks.confirmation.body, /Desk · 12345678a/);
+  await click("12345678b");
+  assert.equal(f.el("#sum-tokens").textContent, "350");
+  assert.equal(f.el("#usage-codex-clear").hidden, true);
+  assert.deepEqual(Array.from(f.charts.get("chart-sources").data.datasets[0].data), [200, 100, 50]);
+  assert.deepEqual(Array.from(f.charts.get("chart-daily").data.datasets, d => d.label),
+    Array.from(f.charts.get("chart-sources").data.labels));
+  assert.deepEqual(f.rows().map(row => row[4]), ["200", "100", "50", "350"]);
+  assert.match(f.rows()[2][0], /多设备共有/);
+  assert.equal(f.rows().at(-1)[3], "$20/月");
+  await click("Work");
+  assert.equal(f.el("#sum-tokens").textContent, "360");
+  await click("全部设备");
+  assert.equal(pressed("Work"), "true");
+  assert.equal(pressed("12345678a"), "false");
+  await click("12345678b");
+  assert.equal(pressed("全部设备"), "false");
+  assert.equal(f.el("#sum-tokens").textContent, "260");
+  f.hooks.devices = [devices[0], { ...devices[1], name: "Laptop" }, { deviceId: "c".repeat(32), name: "Studio" }];
+  f.dispatch("codex-usage-view-changed", { reason: "sync" }); await tick();
+  assert.equal(pressed("Laptop"), "true");
+  assert.equal(pressed("Studio"), "false");
+  assert.match(f.rows()[0][0], /Laptop/);
+  assert.equal(f.rows().some(row => row[0].includes("多设备共有")), false);
+  await click("全部总览");
+  assert.equal(pressed("全部总览"), "true");
+  assert.ok(chips().every(btn => btn === chip("全部总览") || btn.getAttribute("aria-pressed") === "false"));
+  await click("Work");
+  await click("Laptop");
+  f.hooks.devices = [devices[0]];
+  f.dispatch("codex-usage-view-changed", { reason: "config" }); await tick();
+  assert.equal(chip("Laptop"), undefined);
+  assert.equal(pressed("Work"), "true");
+  assert.equal(f.el("#sum-tokens").textContent, "10");
+});
+
+test("a local-only installation shows its device even in an empty date range", async () => {
+  const id = "a".repeat(32);
+  const f = await fixture([], { charts: true, devices: [{ deviceId: id, name: "Desk", local: true }] });
+  f.hooks.scans.set("local", { ...scan(0), aggregate: usageTokens(0), deviceBreakdown: [] });
+  f.api.choose();
+  const chips = [...f.el("#usage-sources").children];
+  assert.equal(chips.filter(btn => btn.querySelector(".kind-codex")).length, 2);
+  chips.find(btn => btn.title === "本机 · Desk").click(); await tick();
+  assert.deepEqual(Array.from(f.calls.find(call => call.cmd === "codex_scan_sessions").args.deviceIds), [id]);
+  assert.equal(f.el("#usage-codex-clear").hidden, false);
+  assert.deepEqual(f.rows().map(row => row[4]), ["0", "0"]);
+  assert.match(f.rows()[0][0], /本机 · Desk/);
+  assert.equal(f.rows().some(row => row[0].includes("多设备共有")), false);
+});
 
 test("source composition uses aggregate tokens, keeps same-name accounts distinct and includes shared and archived sources", async () => {
   const accounts = ["one", "two"].map(id => ({ ...account(id, "cursor", null, { membershipType: "pro" }), note: "same", noteAuto: false }));

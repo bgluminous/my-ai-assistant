@@ -6,8 +6,7 @@ import { readFile } from "node:fs/promises";
 import vm from "node:vm";
 
 const source = await readFile(new URL("../src/usage_data.js", import.meta.url), "utf8");
-async function fixture(invoke) {
-  const values = new Map();
+async function fixture(invoke, values = new Map()) {
   const listeners = new Map();
   const target = new EventTarget();
   class DetailEvent extends Event { constructor(type, options) { super(type); this.detail = options?.detail; } }
@@ -56,6 +55,27 @@ test("device-filtered requests never overwrite the all-device cache", async () =
   assert.equal(calls.length, 2);
   assert.equal(f.api.getCachedScan("all", "", "device-a").scan.aggregate.totalTokens, 10);
   assert.equal(f.api.getCachedScan("all", "").scan.aggregate.totalTokens, 30);
+});
+
+test("device sets share one query in either order while the tray reads only the unfiltered total", async () => {
+  const storage = new Map(), calls = [];
+  const backend = async (cmd, args) => {
+    calls.push(cmd);
+    return scan(args.deviceIds?.length ? 350 : 470);
+  };
+  const main = await fixture(backend, storage);
+  const tray = await fixture(backend, storage);
+  const day = "today:2026-11-29";
+  const queries = [["b", "a", "a"], ["a", "b"]].map(deviceIds => main.api.fetchCodexScan({ key: day, deviceIds }));
+  assert.equal(queries[0], queries[1]);
+  await Promise.all(queries);
+  assert.equal(tray.api.peekScanForDay("2026-11-29"), null);
+  await tray.api.fetchCodexScan({ key: day });
+  assert.equal(tray.api.peekScanForDay("2026-11-29").entry.scan.aggregate.totalTokens, 470);
+  assert.equal(main.api.getCachedScan(day, "", ["b", "a"]).scan.aggregate.totalTokens, 350);
+  assert.equal(main.api.getCachedScan(day, "", []).scan.aggregate.totalTokens, 470);
+  assert.equal(main.api.getCachedScan("day:2026-11-28", "", ["a", "b"]), null);
+  assert.equal(calls.length, 2);
 });
 
 test("clearing reloads only the archive until an explicit scan or sync", async () => {

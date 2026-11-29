@@ -32,7 +32,7 @@ async function fixture(name, { sync, ipc, accounts = [], globalMinutes = 0, sync
   class Node {
     value = ""; hidden = false; disabled = false; textContent = ""; dataset = {}; children = []; handlers = new Map();
     classList = { toggle() {}, add() {}, remove() {}, contains() { return false; } };
-    style = {}; selectedOptions = [{ textContent: "全部设备" }];
+    style = {};
     addEventListener(type, handler) { this.handlers.set(type, handler); }
     querySelectorAll() { return []; } querySelector() { return new Node(); }
     closest() { return null; } after() {}
@@ -91,7 +91,7 @@ async function fixture(name, { sync, ipc, accounts = [], globalMinutes = 0, sync
       rebuildChips = applyVisibility = syncRangeControls = hooks.noop;
       deletedDirty = false;
       export { refreshUsage, loadView };
-      export function choose(key) { panelVisible = true; renderedFor = ""; selection = key; selectedKeys.clear(); if (key !== "all") selectedKeys.add(key); }
+      export function choose(key) { panelVisible = true; renderedFor = ""; selectedKeys.clear(); if (key !== "all") selectedKeys.add(key); syncSelection(); }
       export function shiftDay(offset) { anchor = new Date(dayStartMs(offset)); }
       export function state() { return { loading, manual: !!manualRefresh, local: overviewResults.get("local") }; }`,
     tray_panel: `render = applyTab = applyDayHead = syncHeaderRefresh = syncOverviewLoading = overviewTip = hooks.noop;
@@ -400,7 +400,7 @@ test("late GPT archive results cannot overwrite a new source, date, device or co
     tokens = 25;
     if (change === "source") f.api.choose("local-claude");
     if (change === "date") f.api.shiftDay(-1);
-    if (change === "device") f.el("#usage-codex-device").value = "other-device";
+    if (change === "device") f.api.choose("device:other-device");
     if (change === "config") await f.event("config");
     else await f.api.loadView(true);
     old.resolve(scan(999));

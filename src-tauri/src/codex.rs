@@ -9,7 +9,7 @@ use walkdir::WalkDir;
 
 use crate::http;
 use crate::paths;
-use crate::pricing::{TokenRow, UsageAggregate};
+use crate::pricing::{DailyUsage, HourlyUsage, TokenRow, UsageAggregate};
 #[cfg(test)]
 use crate::session_scan::TimeRange;
 use crate::session_scan::{self, FileCache};
@@ -452,10 +452,45 @@ pub async fn codex_usage(jwt: String) -> Result<CodexUsage, String> {
 #[serde(rename_all = "camelCase")]
 pub struct CodexScan {
     pub aggregate: UsageAggregate,
+    pub device_breakdown: Vec<DeviceUsage>,
     pub files_scanned: usize,
     pub sessions: usize,
     pub roots: Vec<String>,
     pub days: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceUsage {
+    pub device_id: Option<String>,
+    pub total_tokens: f64,
+    pub total_equivalent_usd: f64,
+    pub daily: Vec<DailyUsage>,
+    pub hourly: Vec<HourlyUsage>,
+}
+
+impl DeviceUsage {
+    pub fn from_aggregate(device_id: Option<String>, aggregate: &UsageAggregate) -> Self {
+        // 模型明细已在总计返回。设备趋势只需要每日合计，避免重复缓存完整的模型序列。
+        let daily = aggregate
+            .daily
+            .iter()
+            .map(|day| DailyUsage {
+                date: day.date.clone(),
+                tokens: day.tokens,
+                equivalent_usd: day.equivalent_usd,
+                actual_usd: day.actual_usd,
+                models: Vec::new(),
+            })
+            .collect();
+        Self {
+            device_id,
+            total_tokens: aggregate.total_tokens,
+            total_equivalent_usd: aggregate.total_equivalent_usd,
+            daily,
+            hourly: aggregate.hourly.clone(),
+        }
+    }
 }
 
 fn codex_roots(home: Option<String>) -> Vec<PathBuf> {
@@ -698,9 +733,11 @@ pub async fn codex_scan_sessions(
     until_ms: Option<i64>,
     home: Option<String>,
     device_id: Option<String>,
+    device_ids: Option<Vec<String>>,
 ) -> Result<CodexScan, String> {
     let _operation = crate::operations::begin()?;
-    crate::codex_sync::query(days, since_ms, until_ms, home, device_id, true).await
+    let selected = device_ids.unwrap_or_else(|| device_id.into_iter().collect());
+    crate::codex_sync::query(days, since_ms, until_ms, home, selected, true).await
 }
 
 pub(crate) fn collect_sessions(home: Option<String>) -> (Vec<(String, ParsedFile)>, Vec<String>) {

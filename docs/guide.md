@@ -77,6 +77,9 @@ coverage, authorization, and archive history, see the
 Select one or more sources in **Usage**. Choose a day, week, month, all time, or a custom range.
 The charts break down tokens and costs by model, source, and token type.
 
+- **ChatGPT devices** can be selected individually, together, or alongside other sources.
+  Choose **ChatGPT · All devices** to include every device. Charts and bills count a record
+  collected by multiple selected devices once under **Shared across devices**.
 - **Equivalent API cost** applies model prices per million tokens. The plan multiple divides that
   cost for the selected period by the full monthly fees of known plans. Models without a price
   still contribute to the token count.

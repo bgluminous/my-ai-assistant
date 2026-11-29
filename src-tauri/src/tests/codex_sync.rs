@@ -164,6 +164,65 @@ impl Transport for Center {
 fn memory() -> store::Store {
     store::Store::init(Connection::open_in_memory().unwrap()).unwrap()
 }
+
+#[test]
+fn selected_devices_partition_copied_usage_and_costs() {
+    let time = 1_790_000_000_000;
+    let event = |session: &str, input_tokens| {
+        WireRecord::new(store::Record::Usage {
+            session_id: session.into(),
+            timestamp_ms: Some(time),
+            model: "gpt-test".into(),
+            input_tokens,
+            cache_read_tokens: 0,
+            output_tokens: 0,
+            total_usage: None,
+            occurrence: 0,
+        })
+    };
+    let shared = event("copied", 50);
+    let records = vec![
+        ("a".into(), event("desktop", 100)),
+        ("b".into(), event("notebook", 200)),
+        ("a".into(), shared.clone()),
+        ("b".into(), shared.clone()),
+        ("c".into(), shared),
+    ];
+    let mut prices = pricing::PricingTable::default();
+    prices.models.insert(
+        "gpt-test".into(),
+        pricing::ModelPrice {
+            input: 10_000.0,
+            ..Default::default()
+        },
+    );
+    let range = TimeRange::new(None, Some(time), Some(time + 1));
+    let hourly = pricing::hourly_dates_for(Some(time), Some(time));
+    let check = |ids: &[&str], expected: &[(Option<&str>, u64)], sessions| {
+        let selected = ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        let (groups, count) = store::group_usage_rows(records.clone(), &selected, &range);
+        assert_eq!(count, sessions);
+        let (total, parts) = price_device_groups(groups, &prices, hourly.as_deref());
+        assert_eq!(parts.len(), expected.len());
+        let tokens = expected.iter().map(|(_, tokens)| tokens).sum::<u64>() as f64;
+        assert_eq!(total.total_tokens, tokens);
+        assert_eq!(total.total_equivalent_usd, tokens / 100.0);
+        for (part, (id, n)) in parts.iter().zip(expected) {
+            assert_eq!(part.device_id.as_deref(), *id);
+            assert_eq!(part.total_tokens, *n as f64);
+            assert_eq!(part.total_equivalent_usd, *n as f64 / 100.0);
+            assert_eq!(part.hourly[0].tokens, part.total_tokens);
+            assert_eq!(part.daily[0].equivalent_usd, part.total_equivalent_usd);
+        }
+    };
+    check(&["a"], &[(Some("a"), 150)], 2);
+    check(&["b"], &[(Some("b"), 250)], 2);
+    let both = [(None, 50), (Some("a"), 100), (Some("b"), 200)];
+    check(&["b", "a", "a"], &both, 3);
+    check(&[], &both, 3);
+    check(&["missing"], &[], 0);
+}
+
 fn add(s: &store::Store, n: usize) {
     for i in 0..n {
         let r = store::Record::Usage {

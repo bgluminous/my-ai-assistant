@@ -351,17 +351,18 @@ export function colorFor(index) {
 }
 
 /** 按指定指标取 Top N 模型切片 { label, value }，其余合并为「其他」（各处饼图共用）。 */
-export function topSlices(models, metric, n) {
+export function topSlices(models, metric, n, keep) {
   const list = (models || [])
     .filter((m) => m[metric] > 0)
     .slice()
     .sort((a, b) => b[metric] - a[metric]);
-  const top = list.slice(0, n);
-  const rest = list.slice(n);
-  const slices = top.map((m) => ({ label: m.model, value: m[metric] }));
-  if (rest.length) {
-    slices.push({ label: translate("shared.other"), value: rest.reduce((sum, m) => sum + m[metric], 0) });
-  }
+  const slices = [];
+  let other = 0;
+  list.forEach((item, index) => {
+    if (index < n || keep?.(item)) slices.push({ label: item.model, value: item[metric] });
+    else other += item[metric];
+  });
+  if (other > 0) slices.push({ label: translate("shared.other"), value: other });
   return slices;
 }
 

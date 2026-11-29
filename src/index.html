@@ -155,6 +155,7 @@
               </button>
             </div>
           </div>
+          <p id="usage-codex-device-error" class="status bad" role="status" hidden></p>
         </div>
 
         <div id="usage-sync-summary" hidden></div>
@@ -166,13 +167,9 @@
               <input id="usage-codex-home" type="text" readonly data-i18n-title="usage.changeTheCollectionFolderInSettingsUnder" data-i18n-placeholder="usage.defaultFolderChangeInSettings" />
             </label>
             <button id="usage-codex-scan" class="secondary" type="button" data-i18n="usage.rescan"></button>
-            <label class="inline"><span data-i18n="usage.device"></span>
-              <select id="usage-codex-device"><option value="" data-i18n="usage.allDevices"></option></select>
-            </label>
-            <button id="usage-codex-clear" class="secondary" type="button" disabled data-i18n="usage.clearThisDeviceSCache"></button>
+            <button id="usage-codex-clear" class="secondary" type="button" hidden data-i18n="usage.clearThisDeviceSCache"></button>
           </div>
           <p class="muted small" data-i18n="usage.includesArchivedGptUsageAtCurrentApi"></p>
-          <p id="usage-codex-device-error" class="status bad" role="status" hidden></p>
         </div>
 
         <!-- 本地 Claude Code 用量分析：扫描 ~/.claude/projects 会话日志；统计范围由上方时间跨度 TAB 决定 -->

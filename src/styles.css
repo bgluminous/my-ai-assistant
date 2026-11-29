@@ -699,6 +699,7 @@ button:focus-visible, .tab:focus-visible, .chip:focus-visible, .icon-btn:focus-v
   cursor: pointer;
   user-select: none;
 }
+#legend-sources { flex-basis: clamp(124px, 32%, 190px); overflow-y: auto; align-content: safe center; }
 .pie-legend li:hover .pie-legend-label { color: var(--text-strong); }
 .pie-legend-swatch { width: 10px; height: 10px; border-radius: 3px; flex-shrink: 0; }
 /* 过长的模型名按省略号截断，完整名字放在 title 里悬停查看 */
@@ -1101,7 +1102,11 @@ td.account-actions { white-space: nowrap; }
 }
 .range-custom input[type="date"]:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--ring); }
 
-.chip-row { display: flex; flex-wrap: wrap; gap: 8px; }
+.chip-row { display: flex; flex-wrap: wrap; gap: 8px; max-width: 100%; }
+#usage-sources { flex: 1 1 20rem; min-width: 0; }
+.chip-device-name { min-width: 0; max-width: 22ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#usage-sources .chip-select { max-width: 100%; }
+#usage-meta, #usage-overview .account-note { overflow-wrap: anywhere; }
 .chip-select {
   display: inline-flex;
   align-items: center;
@@ -1190,6 +1195,9 @@ button.secondary.danger:hover:not(:disabled) {
   .site-header { flex-wrap: wrap; }
   .tab span { display: none; }
   .tab svg { width: 18px; height: 18px; }
+  #usage-overview .section-heading { flex-direction: column; align-items: flex-start; gap: 4px; }
+  #usage-overview th, #usage-overview td { padding-inline: 8px; }
+  #usage-overview .account-ident { min-width: 8em; gap: 4px; }
 }
 
 /* ---------- 关于页 ---------- */

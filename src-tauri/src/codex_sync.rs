@@ -1073,7 +1073,7 @@ pub async fn query(
     since_ms: Option<i64>,
     until_ms: Option<i64>,
     home: Option<String>,
-    device_id: Option<String>,
+    device_ids: Vec<String>,
     scan: bool,
 ) -> Result<codex::CodexScan> {
     let (cfg, generation) = {
@@ -1096,22 +1096,51 @@ pub async fn query(
                 s.records(&profile)
             })
         })?;
-        let (rows, sessions) = store::aggregate_rows(
+        let (groups, sessions) = store::group_usage_rows(
             records,
-            device_id.as_deref(),
+            &device_ids,
             &TimeRange::new(days, since_ms, until_ms),
         );
         let hourly = pricing::hourly_dates_for(since_ms, until_ms.map(|u| u - 1));
-        Ok(codex::CodexScan {
-            aggregate: pricing::aggregate_and_price_for(rows, &pricing::load(), hourly.as_deref()),
-            files_scanned: count,
-            sessions,
-            roots,
-            days,
+        let prices = pricing::load();
+        let (aggregate, device_breakdown) = price_device_groups(groups, &prices, hourly.as_deref());
+        checked(generation, || {
+            Ok(codex::CodexScan {
+                aggregate,
+                device_breakdown,
+                files_scanned: count,
+                sessions,
+                roots,
+                days,
+            })
         })
     })
     .await
     .map_err(|_| "sync_scan_failed")?
+}
+
+fn price_device_groups(
+    groups: std::collections::BTreeMap<Option<String>, Vec<pricing::TokenRow>>,
+    prices: &pricing::PricingTable,
+    hourly: Option<&[String]>,
+) -> (pricing::UsageAggregate, Vec<codex::DeviceUsage>) {
+    let price = |rows| pricing::aggregate_and_price_for(rows, prices, hourly);
+    let single = groups.len() == 1;
+    let mut breakdown = Vec::with_capacity(groups.len());
+    let mut all_rows = Vec::new();
+    for (device, rows) in groups {
+        if !single {
+            all_rows.extend_from_slice(&rows);
+        }
+        let aggregate = price(rows);
+        if device.is_some() || aggregate.total_tokens > 0.0 {
+            breakdown.push(codex::DeviceUsage::from_aggregate(device, &aggregate));
+        }
+        if single {
+            return (aggregate, breakdown);
+        }
+    }
+    (price(all_rows), breakdown)
 }
 #[tauri::command]
 pub async fn codex_usage_query(
@@ -1119,9 +1148,11 @@ pub async fn codex_usage_query(
     since_ms: Option<i64>,
     until_ms: Option<i64>,
     device_id: Option<String>,
+    device_ids: Option<Vec<String>>,
 ) -> Result<codex::CodexScan> {
     let _operation = crate::operations::begin()?;
-    query(days, since_ms, until_ms, None, device_id, false).await
+    let selected = device_ids.unwrap_or_else(|| device_id.into_iter().collect());
+    query(days, since_ms, until_ms, None, selected, false).await
 }
 #[tauri::command]
 pub fn codex_usage_devices() -> Result<Vec<DeviceView>> {

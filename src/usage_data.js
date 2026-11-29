@@ -7,7 +7,7 @@ import { invoke, emit, listen } from "./shared.js";
 //   多日区间，按日历区间命名）；托盘按日探查时还会回退到 7 / 30 等旧版天数键。
 //   Cursor 的数据源是后端按账户维护的本地用量事件库：任何区间都由后端从事件库切片，只有事件库
 //   过期 / 强制刷新时才联网同步（增量），切换区间不再联网；缓存条目的 at 取事件库的同步时间。
-// Codex 键：scan2:${rangeKey}:${home}:${deviceId}，空 deviceId 表示全部设备。
+// Codex 键末尾是排序、去重的设备 ID 列表；空串表示全部设备，与托盘共用。
 // Claude 键：cscan:${rangeKey}:${home}，rangeKey 同 Codex（本地 Claude Code 会话扫描）。
 
 export const USAGE_CACHE_PREFIX = "usage-cache:v8:";
@@ -421,8 +421,12 @@ function makeScanSource({ prefix, command, codex = false }) {
   const mem = new Map();
   const hasData = (entry) => !!(entry.scan && entry.scan.aggregate);
 
-  const getCached = (rangeKey, home, deviceId) => {
-    const key = `${rangeKey}:${home || ""}${codex ? `:${deviceId || ""}` : ""}`;
+  const scanKey = (rangeKey, home, devices) => {
+    const scope = Array.isArray(devices) ? [...new Set(devices)].sort().join(",") : devices || "";
+    return `${rangeKey}:${home || ""}${codex ? `:${scope}` : ""}`;
+  };
+  const getCached = (rangeKey, home, devices) => {
+    const key = scanKey(rangeKey, home, devices);
     let entry = mem.get(key) || null;
     if (!entry) {
       const stored = cacheLoad(`${prefix}${key}`);
@@ -462,11 +466,12 @@ function makeScanSource({ prefix, command, codex = false }) {
     return peekForDay(ymd, h);
   };
 
-  const fetch = ({ key: explicitKey, days, sinceMs, untilMs, home, deviceId, force, archiveOnly = false } = {}) => {
+  const fetch = ({ key: explicitKey, days, sinceMs, untilMs, home, deviceId, deviceIds, force, archiveOnly = false } = {}) => {
     const h = home || "";
     const rangeKey = explicitKey || scanRangeKey(days, sinceMs, untilMs);
-    const key = `${rangeKey}:${h}${codex ? `:${deviceId || ""}` : ""}`;
-    const cached = getCached(rangeKey, h, deviceId);
+    const devices = deviceIds ?? deviceId;
+    const key = scanKey(rangeKey, h, devices);
+    const cached = getCached(rangeKey, h, devices);
     if (!force && cached && !cached.stale && isUsageCacheFresh(cached.at)) return Promise.resolve(cached);
     const inflightKey = `${prefix}${key}${archiveOnly ? ":archive" : ""}`;
     if (inflight.has(inflightKey)) return inflight.get(inflightKey);
@@ -480,7 +485,7 @@ function makeScanSource({ prefix, command, codex = false }) {
         sinceMs: sinceMs ?? null,
         untilMs: untilMs ?? null,
         home: h || null,
-        ...(codex ? { deviceId: deviceId || null } : {}),
+        ...(codex ? { deviceId: deviceId || null, deviceIds: deviceIds ?? null } : {}),
       }),
       command
     )
@@ -488,7 +493,7 @@ function makeScanSource({ prefix, command, codex = false }) {
         if (codex && configRevision !== codexConfigRevision) throw new Error("sync_cancelled");
         // 同一空间在读取期间又有数据落库时跟进最新存档，不回退旧数据，也不重复扫描。
         if (codex && revision !== codexRevision) return fetch({
-          key: rangeKey, days, sinceMs, untilMs, home, deviceId, force: true, archiveOnly: true,
+          key: rangeKey, days, sinceMs, untilMs, home, deviceId, deviceIds, force: true, archiveOnly: true,
         });
         const entry = { scan, at: Date.now() };
         mem.set(key, entry);
@@ -497,7 +502,7 @@ function makeScanSource({ prefix, command, codex = false }) {
       }, (error) => {
         if (codex && configRevision !== codexConfigRevision) throw new Error("sync_cancelled");
         if (codex && revision !== codexRevision) return fetch({
-          key: rangeKey, days, sinceMs, untilMs, home, deviceId, force: true, archiveOnly: true,
+          key: rangeKey, days, sinceMs, untilMs, home, deviceId, deviceIds, force: true, archiveOnly: true,
         });
         throw attachUsageCache(error, cached);
       })

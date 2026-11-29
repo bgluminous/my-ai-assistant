@@ -588,12 +588,13 @@ pub fn with_store<T>(f: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
     f(&mut Store::init(db)?)
 }
 
-/// 全量关系图先确定规范事件与全部来源设备，再过滤设备和时间。父记录晚到也可修正分叉时间。
-pub fn aggregate_rows(
+/// 全量关系图先确定规范事件与全部来源，再按所选设备划分互斥分项。None 表示多台所选设备共有。
+pub fn group_usage_rows(
     records: Vec<(String, WireRecord)>,
-    device: Option<&str>,
+    selected: &[String],
     range: &TimeRange,
-) -> (Vec<TokenRow>, usize) {
+) -> (BTreeMap<Option<String>, Vec<TokenRow>>, usize) {
+    let selected: BTreeSet<&String> = selected.iter().collect();
     let mut sessions = BTreeMap::<String, (Option<String>, Option<i64>)>::new();
     for (_, r) in &records {
         if let Record::Session {
@@ -701,17 +702,38 @@ pub fn aggregate_rows(
                 .insert(d);
         }
     }
-    let mut rows = Vec::new();
+    let mut groups = BTreeMap::<Option<String>, Vec<TokenRow>>::new();
     let mut selected_sessions = BTreeSet::new();
     for (_, (row, devices, id)) in canonical {
-        if device.is_none_or(|d| devices.contains(d))
-            && range.contains(row.timestamp_ms.and_then(DateTime::from_timestamp_millis))
-        {
-            selected_sessions.insert(id);
-            rows.push(row);
+        if !range.contains(row.timestamp_ms.and_then(DateTime::from_timestamp_millis)) {
+            continue;
         }
+        let mut matched = devices
+            .into_iter()
+            .filter(|d| selected.is_empty() || selected.contains(d));
+        let Some(first) = matched.next() else {
+            continue;
+        };
+        let device = if matched.next().is_some() {
+            None
+        } else {
+            Some(first)
+        };
+        groups.entry(device).or_default().push(row);
+        selected_sessions.insert(id);
     }
-    (rows, selected_sessions.len())
+    (groups, selected_sessions.len())
+}
+
+#[cfg(test)]
+pub fn aggregate_rows(
+    records: Vec<(String, WireRecord)>,
+    device: Option<&str>,
+    range: &TimeRange,
+) -> (Vec<TokenRow>, usize) {
+    let selected = device.map(str::to_owned);
+    let (groups, sessions) = group_usage_rows(records, selected.as_slice(), range);
+    (groups.into_values().flatten().collect(), sessions)
 }
 
 #[cfg(test)]

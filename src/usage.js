@@ -107,9 +107,7 @@ const OVERVIEW_CONCURRENCY = 2;
 // 账户刷新触发的用量预取：缓存比这更新鲜就跳过（防与刚完成的拉取重复走网络）
 const PREFETCH_MIN_AGE_MS = 60_000;
 
-// 统计对象为多选：selectedKeys 为选中的 chip 值（Cursor 账户 id / "local" / "local-claude" / "deleted"），
-// 空集 = 「全部总览」。selection 由它推导（syncSelection）：
-// "all"（空集）| 单个键（单选，走专属视图）| "multi"（两项及以上，合并视图）
+// 筛选项可多选。空集为全部总览，仅选 GPT 设备时共用一份按设备集合查询的 GPT 视图。
 const selectedKeys = new Set();
 let selection = "all";
 // 时间范围：period 为周期类型，anchor 为周期内任意一天（本地 0 点），日 / 周 / 月由它定位当前区间，
@@ -250,8 +248,14 @@ const LOCAL_SOURCES = {
 const LOCAL_KEYS = Object.keys(LOCAL_SOURCES);
 // 「已删除」chip 的键：全部已删除账户保留的数据作为一个整体项参与选择
 const DELETED_SELECTION = "deleted";
-// 两项及以上被选中时的 selection 值：所选来源的合并视图
+// 多种来源组合使用合并视图。仅勾选不同 GPT 设备时共用 GPT 视图。
 const MULTI_SELECTION = "multi";
+const DEVICE_PREFIX = "device:";
+const isDeviceKey = (key) => key.startsWith(DEVICE_PREFIX);
+
+function selectedDeviceIds() {
+  return [...selectedKeys].filter(isDeviceKey).map((key) => key.slice(DEVICE_PREFIX.length)).sort();
+}
 
 function isLocalSelection(value = selection) {
   return Object.prototype.hasOwnProperty.call(LOCAL_SOURCES, value);
@@ -269,18 +273,19 @@ function isMergedView() {
 /** 由 selectedKeys 推导 selection。 */
 function syncSelection() {
   if (!selectedKeys.size) selection = "all";
+  else if ([...selectedKeys].every(isDeviceKey)) selection = "local";
   else if (selectedKeys.size === 1) selection = [...selectedKeys][0];
   else selection = MULTI_SELECTION;
 }
 /**
  * 当前视图参与合并的来源：全部总览取全部；多选按 selectedKeys 过滤；
- * 「已删除」单选只含已删除账户。单账户 / 单本地视图不走这里。
+ * 「已删除」单选只含已删除账户，GPT 设备共享一个存档查询。
  */
 function activeSources() {
   const all = selection === "all";
   return {
     cursorAccounts: getAccounts().filter((a) => (a.kind === "cursor" || a.kind === "opencode") && (all || selectedKeys.has(a.id))),
-    localKeys: LOCAL_KEYS.filter((key) => all || selectedKeys.has(key)),
+    localKeys: LOCAL_KEYS.filter((key) => all || selectedKeys.has(key) || (key === "local" && selectedDeviceIds().length > 0)),
     includeDeleted: all || selectedKeys.has(DELETED_SELECTION),
   };
 }
@@ -290,19 +295,37 @@ function localHomeRaw(key) {
   return el(LOCAL_SOURCES[key].homeInput).value.trim();
 }
 
-function selectedCodexDevice() {
-  return selection === "local" ? el("#usage-codex-device").value : "";
+let codexDeviceListSeq = 0;
+let codexDevices = null;
+
+function indexCodexDevices(devices) {
+  const byName = new Map();
+  for (const device of devices) {
+    if (!byName.has(device.name)) byName.set(device.name, []);
+    byName.get(device.name).push(device.deviceId);
+  }
+  return new Map(devices.map((device) => {
+    const ids = byName.get(device.name);
+    let shortId = "";
+    if (ids.length > 1) {
+      let length = 8;
+      const others = ids.filter((id) => id !== device.deviceId);
+      while (length < device.deviceId.length && others.some((id) => id.startsWith(device.deviceId.slice(0, length)))) length++;
+      shortId = device.deviceId.slice(0, length);
+    }
+    return [device.deviceId, { ...device, shortId }];
+  }));
 }
 
-let codexDeviceListSeq = 0;
-let lastDevices = null;
-function renderDeviceChoices() {
-  if (!lastDevices) return;
-  const select = el("#usage-codex-device");
-  const previous = select.value;
-  select.replaceChildren(new Option(translate("usage.allDevices"), ""), ...lastDevices.map((d) => new Option(`${d.local ? translate("usage.thisDevice") : ""}${d.name}`, d.deviceId)));
-  if (lastDevices.some((d) => d.deviceId === previous)) select.value = previous;
-  el("#usage-codex-clear").disabled = !select.value;
+function deviceName(device) {
+  return (device.local ? translate("usage.thisDevice") : "") + device.name;
+}
+
+function deviceLabel(id) {
+  if (id == null) return translate("usage.sharedDevices");
+  const device = codexDevices?.get(id);
+  if (!device) return `MAA-${id.slice(0, 8)}`;
+  return [deviceName(device), device.shortId].filter(Boolean).join(" · ");
 }
 
 async function refreshCodexDevices() {
@@ -310,17 +333,28 @@ async function refreshCodexDevices() {
   el("#usage-codex-device-error").hidden = true;
   try {
     const [devices, config] = await Promise.all([invoke("codex_usage_devices"), invoke("codex_usage_sync_get")]);
-    if (seq !== codexDeviceListSeq) return;
-    lastDevices = devices;
-    renderDeviceChoices();
+    if (seq !== codexDeviceListSeq) return true;
+    codexDevices = indexCodexDevices(devices);
     el("#usage-codex-home").value = config.sourceHome;
   } catch (error) {
-    if (seq === codexDeviceListSeq) {
-      const node = el("#usage-codex-device-error");
-      node.textContent = translate("usage.couldNotReadDevices", syncError(error));
-      node.hidden = false;
-    }
+    if (seq !== codexDeviceListSeq) return true;
+    const node = el("#usage-codex-device-error");
+    node.textContent = translate("usage.couldNotReadDevices", syncError(error));
+    node.hidden = false;
   }
+  const current = selectionKey();
+  rebuildChips();
+  if (current !== selectionKey()) {
+    applyVisibility();
+    if (panelVisible) void loadView(false);
+    else {
+      loadSeq++;
+      loading = false;
+      setLoadingHint(false);
+    }
+    return true;
+  }
+  return false;
 }
 
 /* ---------- 时间范围（周期 + 滑动 / 自定义区间） ---------- */
@@ -471,7 +505,7 @@ function currentAccount() {
   return getAccounts().find((a) => a.id === selection) || null;
 }
 function selectionKey() {
-  if (isLocalSelection()) return `${selection}:${scanKey()}:${localHomeRaw(selection)}:${selectedCodexDevice()}`;
+  if (isLocalSelection()) return `${selection}:${scanKey()}:${localHomeRaw(selection)}:${selectedDeviceIds().join(",")}`;
   // 多选：所选集合本身也是视图身份的一部分
   if (isMultiSelection()) return `multi:${[...selectedKeys].sort().join(",")}:${rangeKey()}:${scanKey()}`;
   // 今天的键含日期（today:YYYY-MM-DD），跨零点后自动视为新视图
@@ -679,10 +713,25 @@ function todayBandColor() {
   return accent ? hexAlpha(accent, 0.12) : "rgba(110, 168, 254, 0.10)";
 }
 
-/**
- * 总览各来源（Cursor / OpenCode 账户 + 本地 Codex / Claude 分析）的统一顺序：
- * 按当前已有数据的总 Token 降序，无数据的来源垫底。账单表、堆叠柱和来源饼图共用此顺序。
- */
+function codexDeviceRows(result) {
+  const selected = selectedDeviceIds();
+  const scan = result?.scan;
+  const byId = new Map((scan?.deviceBreakdown || []).map((part) => [part.deviceId, part]));
+  const ids = selected.length ? selected : codexDevices?.keys() || [];
+  for (const id of ids) {
+    if (!byId.has(id)) byId.set(id, scan ? { totalTokens: 0, totalEquivalentUsd: 0 } : null);
+  }
+  // 首次读取设备清单或读取旧的汇总缓存时，仍可展示已有的合计。
+  if (!byId.size || (scan && !scan.deviceBreakdown)) {
+    return [{ kind: "local", result, agg: scan?.aggregate, tokens: scan?.aggregate.totalTokens || 0,
+      label: selected.length === 1 ? deviceLabel(selected[0]) : LOCAL_SOURCES.local.label }];
+  }
+  return [...byId].map(([id, agg]) => ({
+    kind: "local", label: deviceLabel(id), device: true, result, agg, tokens: agg?.totalTokens || 0,
+  }));
+}
+
+/** 账单、堆叠柱和来源饼图使用相同的来源分项，按总 Token 降序。 */
 function overviewSourceOrder() {
   const entries = [];
   const active = activeSources();
@@ -700,8 +749,11 @@ function overviewSourceOrder() {
   }
   for (const key of active.localKeys) {
     const local = overviewResults.get(key) || null;
-    const scanAgg = local && local.scan ? local.scan.aggregate : null;
-    entries.push({ kind: key, account: null, result: local, tokens: scanAgg ? scanAgg.totalTokens : 0 });
+    if (key === "local") entries.push(...codexDeviceRows(local));
+    else {
+      const agg = local?.scan?.aggregate;
+      entries.push({ kind: key, result: local, label: LOCAL_SOURCES[key].label, agg, tokens: agg?.totalTokens || 0 });
+    }
   }
   entries.sort((a, b) => b.tokens - a.tokens);
   return entries;
@@ -720,10 +772,11 @@ function collectDailySources() {
         hourly: r.agg.hourly || [],
       });
     } else {
-      const scanAgg = src.result && src.result.scan ? src.result.scan.aggregate : null;
+      const scanAgg = src.agg;
       if (scanAgg) {
         sources.push({
-          label: LOCAL_SOURCES[src.kind].label,
+          label: src.device ? `ChatGPT · ${src.label}` : src.label,
+          device: src.device,
           totalTokens: scanAgg.totalTokens,
           daily: scanAgg.daily || [],
           hourly: scanAgg.hourly || [],
@@ -994,6 +1047,7 @@ function doughnutOptions(labelFormatter) {
   return {
     responsive: true,
     maintainAspectRatio: false,
+    animation: { duration: chartAnimMs(1000) },
     plugins: {
       legend: { display: false },
       tooltip: {
@@ -1131,12 +1185,16 @@ function renderChartsInner(agg, dailySources) {
   // 按当前区间聚合总量统计来源，不能用按日数据求和（无时间戳的用量也计入总量）。
   // 每项对应独立来源，同名账户不合并；本地日志保持各自的共享来源口径。
   const sourceSlices = topSlices(dailySources.map((source) => ({
-    model: source.label, totalTokens: source.totalTokens,
-  })), "totalTokens", 8);
+    model: source.label, totalTokens: source.totalTokens, device: source.device,
+  })), "totalTokens", 8, (source) => source.device);
   const sourceLabels = sourceSlices.map((slice) => slice.label);
   const sourceData = sourceSlices.map((slice) => Math.round(slice.value));
   const sourceColors = sourceSlices.map((_, i) => colorFor(i));
   if (sourceChart) {
+    // 图例隐藏状态按下标保存。筛选或排序后，同一位置换了来源就恢复显示。
+    sourceChart.data.labels.forEach((label, i) => {
+      if (label !== sourceLabels[i] && !sourceChart.getDataVisibility(i)) sourceChart.toggleDataVisibility(i);
+    });
     sourceChart.data.labels = sourceLabels;
     sourceChart.data.datasets[0].data = sourceData;
     sourceChart.data.datasets[0].backgroundColor = sourceColors;
@@ -1166,9 +1224,10 @@ function renderChartsInner(agg, dailySources) {
 function rebuildChips() {
   const cursorAccounts = getAccounts().filter((a) => a.kind === "cursor" || a.kind === "opencode");
   const valid = new Set([...cursorAccounts.map((a) => a.id), ...LOCAL_KEYS]);
+  for (const id of codexDevices?.keys() || []) valid.add(DEVICE_PREFIX + id);
   if (deletedRecords.length) valid.add(DELETED_SELECTION);
   for (const key of [...selectedKeys]) {
-    if (!valid.has(key)) selectedKeys.delete(key);
+    if (!valid.has(key) && (codexDevices || !isDeviceKey(key))) selectedKeys.delete(key);
   }
   syncSelection();
 
@@ -1178,7 +1237,18 @@ function rebuildChips() {
     const { primary, email } = usageIdentity(a);
     chips.push({ value: a.id, label: primary, sub: email, kind: a.kind });
   }
-  for (const key of LOCAL_KEYS) chips.push({ value: key, label: key === "local" ? translate("usage.usageAnalysis") : translate("usage.localUsageAnalysis"), sub: "", kind: LOCAL_SOURCES[key].tag });
+  chips.push({ value: "local", label: translate("usage.allDevices"), kind: "codex" });
+  const devices = [...(codexDevices?.values() || [])].sort(
+    (a, b) => Number(b.local) - Number(a.local) || a.name.localeCompare(b.name, locale())
+  );
+  for (const device of devices) {
+    chips.push({ value: DEVICE_PREFIX + device.deviceId, label: deviceName(device), sub: device.shortId, kind: "codex" });
+  }
+  if (!codexDevices) {
+    // 清单暂不可用时保留用户选的 ID，避免悄然扩大统计范围。
+    for (const id of selectedDeviceIds()) chips.push({ value: DEVICE_PREFIX + id, label: deviceLabel(id), kind: "codex" });
+  }
+  chips.push({ value: "local-claude", label: translate("usage.localUsageAnalysis"), kind: "claude" });
   // 已删除账户保留的统计数据：有记录时在末尾给一个「已删除」chip，作为一个整体项参与选择
   if (deletedRecords.length) chips.push({ value: DELETED_SELECTION, label: translate("usage.deleted"), sub: "", kind: "cursor" });
 
@@ -1197,6 +1267,10 @@ function rebuildChips() {
       }
       const label = document.createElement("span");
       label.textContent = c.label;
+      if (isDeviceKey(c.value)) {
+        label.className = "chip-device-name";
+        btn.title = [c.label, c.sub].filter(Boolean).join(" · ");
+      }
       if (c.sub) {
         const ident = document.createElement("span");
         ident.className = "chip-ident";
@@ -1212,6 +1286,7 @@ function rebuildChips() {
       return btn;
     })
   );
+  el("#usage-codex-clear").hidden = !codexDevices || selection !== "local" || selectedDeviceIds().length !== 1;
 }
 
 function applyVisibility() {
@@ -1240,6 +1315,9 @@ function selectSource(value) {
   } else if (selectedKeys.has(value)) {
     selectedKeys.delete(value);
   } else {
+    if (value === "local") {
+      for (const key of selectedKeys) if (isDeviceKey(key)) selectedKeys.delete(key);
+    } else if (isDeviceKey(value)) selectedKeys.delete("local");
     selectedKeys.add(value);
   }
   syncSelection();
@@ -1256,7 +1334,7 @@ function getCachedAgg(account) {
 
 /** 本地来源在当前跨度下的缓存条目；home 为空时用默认目录（键中为空串）。 */
 function getCachedLocal(key, home) {
-  return LOCAL_SOURCES[key].getCached(scanKey(), home, key === "local" ? selectedCodexDevice() : undefined);
+  return LOCAL_SOURCES[key].getCached(scanKey(), home, key === "local" ? selectedDeviceIds() : undefined);
 }
 
 function localPlanMonthlyUsd(key) {
@@ -1443,7 +1521,7 @@ function scanParams(home, force) {
 }
 
 function fetchLocal(key, home, force) {
-  const options = { ...scanParams(home, force), ...(key === "local" ? { deviceId: selectedCodexDevice() } : {}) };
+  const options = { ...scanParams(home, force), ...(key === "local" ? { deviceIds: selectedDeviceIds() } : {}) };
   return LOCAL_SOURCES[key].fetch(options);
 }
 
@@ -1503,6 +1581,15 @@ function renderOverviewTable() {
 
   const totals = { tokens: 0, equivalent: 0, planUsd: 0, planKnown: false };
   let hasData = false;
+  const sources = overviewSourceOrder();
+  const codexRows = sources.filter((source) => source.kind === "local").length;
+  for (const key of activeSources().localKeys) {
+    const price = localPlanMonthlyUsd(key);
+    if (price != null) {
+      totals.planUsd += price;
+      totals.planKnown = true;
+    }
+  }
 
   // 一行一个来源：各 Cursor 账户（含已删除账户保留的数据）+ 本地 Codex / Claude 分析，按总 Token 降序；
   // 统计失败但有缓存数据的来源仍显示旧数字（状态列展示错误）。
@@ -1608,7 +1695,7 @@ function renderOverviewTable() {
     body.append(tr);
   };
 
-  for (const src of overviewSourceOrder()) {
+  for (const src of sources) {
     if (src.kind === "cursor") {
       const a = src.account;
       const result = src.result;
@@ -1713,12 +1800,8 @@ function renderOverviewTable() {
     } else {
       // 用量无法分账户：整个来源的等价费用除以同平台全部已知账户月费。
       const local = src.result;
-      const localAgg = local && local.scan ? local.scan.aggregate : null;
-      const price = localPlanMonthlyUsd(src.kind);
-      if (price != null) {
-        totals.planUsd += price;
-        totals.planKnown = true;
-      }
+      const localAgg = src.agg;
+      const price = src.kind === "local" && codexRows > 1 ? null : localPlanMonthlyUsd(src.kind);
       let localState = "—";
       let localBad = false;
       const localPending = !!local && local.state === "pending";
@@ -1728,11 +1811,11 @@ function renderOverviewTable() {
         localState = localAgg ? translate("usage.updateFailed", local.error) : local.error;
         localBad = true;
       } else if (local && local.state === "ok") {
-        localState = translate("usage.sessions", local.scan.sessions);
+        localState = src.device ? translate("settings.done") : translate("usage.sessions", local.scan.sessions);
       }
       sourceRow({
         kind: LOCAL_SOURCES[src.kind].tag,
-        label: LOCAL_SOURCES[src.kind].label,
+        label: src.label,
         stateText: localState,
         stateBad: localBad,
         statePending: localPending,
@@ -1862,9 +1945,11 @@ function startDeletedJobs(previous, seq) {
   return deletedRecords.map((record) =>
     fetchDeletedAggregate(record)
       .then((entry) => {
+        if (seq !== loadSeq) return;
         overviewResults.set(record.accountId, { state: "ok", agg: entry.agg, at: entry.at });
       })
       .catch((error) => {
+        if (seq !== loadSeq) return;
         const prev = overviewResults.get(record.accountId) || {};
         overviewResults.set(record.accountId, {
           state: "error",
@@ -1917,7 +2002,8 @@ async function loadOverview(force, seq) {
   // 本地扫描来源（Codex / Claude）：缓存种子，与 Cursor 账户同一口径
   for (const key of localKeys) {
     const cachedEntry = getCachedLocal(key, null);
-    const prev = previous.get(key);
+    // GPT 的种子只取当前设备集合的缓存，防止混入上一视图的分项。
+    const prev = key === "local" ? null : previous.get(key);
     const scan = (cachedEntry && cachedEntry.scan) || (prev && prev.scan) || null;
     const at = cachedEntry ? cachedEntry.at : prev && prev.at;
     const fresh = !force && !!cachedEntry && !cachedEntry.stale && Date.now() - cachedEntry.at < ttl;
@@ -1974,8 +2060,10 @@ async function loadOverview(force, seq) {
       next += 1;
       try {
         const entry = await fetchAggregate(acc, { force, full: force });
+        if (seq !== loadSeq) return;
         overviewResults.set(acc.id, { state: "ok", agg: entry.agg, at: entry.at });
       } catch (error) {
+        if (seq !== loadSeq) return;
         const prev = overviewResults.get(acc.id) || {};
         const fallback = error && error.usageCache;
         overviewResults.set(acc.id, {
@@ -2085,12 +2173,20 @@ async function loadCursorAccount(account, force, seq) {
 function renderLocalScan(key, scan, at) {
   const src = LOCAL_SOURCES[key];
   const rootsText = scan.roots.length ? scan.roots.join("、") : translate("usage.sessionFolderNotFound");
+  const codex = key === "local";
+  if (codex) {
+    overviewResults.set("local", { state: "ok", scan, at });
+    el("#usage-overview").hidden = false;
+    renderOverviewTable();
+  }
+  const deviceNames = selectedDeviceIds().map(deviceLabel);
   renderAggregate(scan.aggregate, {
     plan: { monthlyUsd: localPlanMonthlyUsd(key), equivalentUsd: scan.aggregate.totalEquivalentUsd },
     metaText: key === "local"
-      ? translate("usage.sessionsWithUsageCostsAtCurrentRates", src.title, rangeText(), el("#usage-codex-device").selectedOptions[0]?.textContent || translate("usage.allDevices"), scan.sessions)
+      ? translate("usage.sessionsWithUsageCostsAtCurrentRates", src.title, rangeText(),
+        new Intl.ListFormat(locale()).format(deviceNames) || translate("usage.allDevices"), scan.sessions)
       : translate("usage.scannedFilesSessionsFolder", src.title, rangeText(), scan.filesScanned, scan.sessions, rootsText),
-    dailySources: [
+    dailySources: codex ? collectDailySources() : [
       {
         label: src.label,
         totalTokens: scan.aggregate.totalTokens,
@@ -2247,7 +2343,7 @@ function reloadCodexView() {
       try {
         const entry = await fetchCodexScan({
           ...scanParams(merged ? null : localHomeRaw("local"), true),
-          deviceId: selectedCodexDevice(), archiveOnly: true,
+          deviceIds: selectedDeviceIds(), archiveOnly: true,
         });
         if (!current()) continue;
         if (merged) {
@@ -2313,6 +2409,7 @@ function rerenderFromCache() {
     } else if (planChanged && lastAggRender) {
       renderAggregate(lastAggRender.agg, { ...lastAggRender.opts,
         plan: { monthlyUsd: localPlanMonthlyUsd(selection), equivalentUsd: lastAggRender.agg.totalEquivalentUsd } });
+      if (selection === "local") renderOverviewTable();
     }
     return;
   }
@@ -2390,15 +2487,15 @@ function prefetchUsageFor(accounts, { includeLocal = true, forceLocal = false } 
   const canMark = panelVisible && !loading && isMergedView() && renderedFor === selectionKey();
   const enqueue = (key, fetchPromise) => {
     const prev = canMark ? overviewResults.get(key) : null;
+    const pending = prev ? { ...prev, state: "pending" } : null;
     if (prev) {
-      overviewResults.set(key, { ...prev, state: "pending" });
+      overviewResults.set(key, pending);
       marked = true;
     }
     jobs.push(
       fetchPromise.catch((error) => {
-        const cur = overviewResults.get(key);
-        if (cur && cur.state === "pending") {
-          overviewResults.set(key, { ...cur, state: "error", error: resetError(error) });
+        if (pending && overviewResults.get(key) === pending) {
+          overviewResults.set(key, { ...pending, state: "error", error: resetError(error) });
         }
       })
     );
@@ -2442,8 +2539,8 @@ function cacheKeyAffectsCurrentView(key) {
   for (const localKey of LOCAL_KEYS) {
     const prefix = LOCAL_SOURCES[localKey].cachePrefix;
     if (!rest.startsWith(prefix)) continue;
-    const included = selection === "all" || selection === localKey || (isMultiSelection() && selectedKeys.has(localKey));
-    if (!included) return false;
+    if (!activeSources().localKeys.includes(localKey)) return false;
+    if (localKey === "local") return rest === `${prefix}${scanKey()}::${selectedDeviceIds().join(",")}`;
     return rest.slice(prefix.length).startsWith(`${scanKey()}:`);
   }
   return true;
@@ -2550,7 +2647,6 @@ function applyCustomRange() {
 export function initUsage() {
   window.addEventListener("uilanguagechange", () => {
     rebuildChips();
-    renderDeviceChoices();
     el("#usage-range-label").textContent = rangeText();
     if (isMergedView() && renderedFor === selectionKey()) {
       renderOverviewTable();
@@ -2560,27 +2656,31 @@ export function initUsage() {
       if (isDeletedSelection()) renderAggregate(lastAggRender.agg, lastAggRender.opts);
     }
   });
-  void refreshCodexDevices();
-  el("#usage-codex-device").addEventListener("change", () => {
-    el("#usage-codex-clear").disabled = !el("#usage-codex-device").value;
-    renderedAt = 0;
-    loadView(false);
+  void refreshCodexDevices().then((switched) => {
+    // 首次的存档查询可能比设备清单先完成，立即把图例和账单换成设备名。
+    if (switched || !panelVisible || renderedFor !== selectionKey()) return;
+    if (isMergedView()) {
+      renderOverviewTable();
+      renderOverviewMerged();
+    } else if (selection === "local") rerenderFromCache();
   });
   el("#usage-codex-clear").addEventListener("click", async () => {
-    const deviceId = el("#usage-codex-device").value;
-    if (!deviceId) return;
+    const ids = selectedDeviceIds();
+    if (selection !== "local" || ids.length !== 1) return;
+    const [deviceId] = ids;
+    const seq = loadSeq;
     const ok = await confirmDialog({
       title: translate("usage.clearThisDeviceSUsageCacheIn"),
-      body: translate("usage.clearAllHistorySyncedForThisDevice"),
+      body: translate("usage.clearAllHistorySyncedForThisDevice", deviceLabel(deviceId)),
       confirmText: translate("usage.clearCache"), danger: true,
     });
-    if (!ok) return;
+    if (!ok || seq !== loadSeq || !codexDevices?.has(deviceId)) return;
     try { await invoke("codex_usage_cache_clear", { deviceId }); }
     catch (error) { setStatus("bad", () => syncError(error)); }
   });
   window.addEventListener(CODEX_USAGE_CHANGED_EVENT, (event) => {
     if (["local", "sync"].includes(event.detail?.reason)) {
-      void refreshCodexDevices().then(reloadCodexView);
+      void refreshCodexDevices().then((switched) => { if (!switched) return reloadCodexView(); });
       return;
     }
     codexReloadRequested += 1;
@@ -2588,10 +2688,17 @@ export function initUsage() {
     loading = false;
     setLoadingHint(false);
     overviewResults.delete("local");
+    if (event.detail?.reason === "config") {
+      codexDevices = null;
+      rebuildChips();
+    }
     renderedAt = 0;
     lastAttemptAt = 0;
     renderedFor = "";
-    void refreshCodexDevices().then(() => { if (panelVisible) loadView(false); });
+    applyVisibility();
+    el("#usage-overview").hidden = true;
+    const seq = loadSeq;
+    void refreshCodexDevices().then(() => { if (panelVisible && seq === loadSeq) loadView(false); });
   });
   el("#usage-refresh").addEventListener("click", refreshUsage);
   // 原始账单：单账户视图下查看该账户在当前时间范围内的逐笔用量事件（弹窗见 raw_events.js）
@@ -2696,9 +2803,9 @@ export function initUsage() {
       includeLocal: refreshed.some(account => !automaticIds.includes(account.id)),
     });
     // rebuildChips 会清掉已不存在账户的选中项并重新推导 selection；视图类型变了就切过去
-    const before = selection;
+    const before = selectionKey();
     rebuildChips();
-    if (selection !== before) {
+    if (selectionKey() !== before) {
       applyVisibility();
       if (panelVisible) loadView(false);
       return;
