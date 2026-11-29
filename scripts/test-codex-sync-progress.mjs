@@ -90,6 +90,9 @@ test("success collapses only in tray after five seconds and reopening does not e
   const done = snapshot(2, "completed", { state: "idle", lastSuccessAt: 100_000 });
   done.progress.finishedAt = 100_000;
   f.send(done);
+  for (const id of ["stats", "settings", "tray"]) {
+    assert.equal(f.node(id).querySelector(".sync-progress-title").textContent, "GPT 同步完成");
+  }
   f.advance(4999);
   assert.equal(f.node("tray").hidden, false);
   f.advance(1);

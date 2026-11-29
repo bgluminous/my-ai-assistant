@@ -67,7 +67,9 @@ export function syncProgressView(status, { compact = false, showDisabled = false
       counts = translate("syncProgress.recordsPages", number(p.downloadedRecords), number(p.downloadedPages));
     }
   } else if (failed || completed) {
-    title = failed ? (status.state === "paused" ? translate("syncProgress.gptSyncPaused") : translate("syncProgress.gptSyncFailedWaitingToRetry")) : phases.completed;
+    const titleKey = completed ? phases.completed
+      : status.state === "paused" ? "syncProgress.gptSyncPaused" : "syncProgress.gptSyncFailedWaitingToRetry";
+    title = translate(titleKey);
     if (p) counts = translate("syncProgress.uploadedDownloaded", number(p.uploadedRecords), number(p.downloadedRecords));
   }
   return {
