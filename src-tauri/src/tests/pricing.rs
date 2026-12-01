@@ -50,7 +50,7 @@ fn ms(rfc3339: &str) -> i64 {
 }
 
 #[test]
-fn gpt_6_usage_keeps_family_cache_and_fast_prices() {
+fn gpt_6_usage_keeps_family_cache_and_speed_prices() {
     let table = defaults();
     // 输入 10 万、输出 1 万、缓存读 10 万、缓存写 2 万；低于长上下文阈值。
     // 各型号按自己的价格折算，避免费用回退到裸 gpt-6 的 Astra 价。
@@ -68,6 +68,10 @@ fn gpt_6_usage_keeps_family_cache_and_fast_prices() {
         ("cursor-gpt-6_1-terra-high-fast", "gpt-6.1-terra-fast", 0.36),
         ("cursor-gpt-6_2-astra-xhigh-fast", "gpt-6.2-astra-fast", 2.88),
         ("gpt-6.2-sol-high-fast", "gpt-6.2-sol-fast", 0.72),
+        ("gpt-6-astra-ultrafast", "gpt-6-astra-ultrafast", 11.1),
+        ("gpt-6.1-sol-ultrafast", "gpt-6.1-sol-ultrafast", 2.16),
+        ("cursor-gpt-6_2-astra-xhigh-ultrafast", "gpt-6.2-astra-ultrafast", 4.32),
+        ("gpt-6.2-sol-ultrafast-high", "gpt-6.2-sol-ultrafast", 1.08),
     ] {
         let usage = TokenRow {
             output: 10_000.0,

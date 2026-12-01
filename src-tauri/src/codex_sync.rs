@@ -2,7 +2,8 @@
 use crate::{
     audit, codex,
     codex_store::{
-        self as store, Device, DeviceView, RemoteRecord, Result, WireRecord, MAX_BYTES, MAX_RECORDS,
+        self as store, Device, DeviceView, RemoteRecord, Result, TierFact, TierStream, WireRecord, MAX_BYTES,
+        MAX_RECORDS,
     },
     local_crypto, pricing,
     session_scan::TimeRange,
@@ -189,6 +190,7 @@ pub enum SyncPhase {
     Connecting,
     Uploading,
     Downloading,
+    ServiceTiers,
     Recovering,
     Completed,
     Failed,
@@ -492,6 +494,16 @@ pub struct Handshake {
     #[serde(default)]
     pub capabilities: Vec<String>,
 }
+const SERVICE_TIERS: &str = "service-tiers-v1";
+const SERVICE_TIER_SAMPLES: &str = "service-tier-samples-v1";
+impl TierStream {
+    fn endpoint(self) -> &'static str {
+        match self {
+            Self::Legacy => "tiers",
+            Self::Sampling => "tiers/samples",
+        }
+    }
+}
 const EXCLUDE_DEVICE_RECORDS: &str = "exclude-device-records-v1";
 impl Handshake {
     fn validate(&self) -> Result<()> {
@@ -535,6 +547,23 @@ pub struct Page {
     pub has_more: bool,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TierBatch {
+    pub space_id: String,
+    pub epoch: String,
+    pub tiers: Vec<TierFact>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TierPage {
+    #[serde(flatten)]
+    pub batch: TierBatch,
+    pub next_cursor: String,
+    pub has_more: bool,
+}
+
 // 泛型传输边界让测试替身与真实 HTTP 走同一同步状态机，无需正式服务端。
 pub trait Transport {
     async fn handshake(&self) -> Result<Handshake>;
@@ -545,6 +574,18 @@ pub trait Transport {
         cursor: Option<&str>,
         exclude_device_id: Option<&str>,
     ) -> Result<Page>;
+    async fn push_tiers(
+        &self,
+        _h: &Handshake,
+        _stream: TierStream,
+        _device: &str,
+        _tiers: &[TierFact],
+    ) -> Result<TierBatch> {
+        Err("sync_protocol_invalid".into())
+    }
+    async fn tier_changes(&self, _h: &Handshake, _stream: TierStream, _cursor: Option<&str>) -> Result<TierPage> {
+        Err("sync_protocol_invalid".into())
+    }
 }
 struct HttpTransport {
     client: reqwest::Client,
@@ -649,6 +690,30 @@ impl Transport for HttpTransport {
         }
         self.response(req).await
     }
+    async fn push_tiers(
+        &self,
+        h: &Handshake,
+        stream: TierStream,
+        device: &str,
+        tiers: &[TierFact],
+    ) -> Result<TierBatch> {
+        self.response(
+            self.request(reqwest::Method::POST, stream.endpoint())
+                .json(&serde_json::json!({
+                    "spaceId": h.space_id, "epoch": h.epoch, "deviceId": device, "tiers": tiers
+                })),
+        )
+        .await
+    }
+    async fn tier_changes(&self, h: &Handshake, stream: TierStream, cursor: Option<&str>) -> Result<TierPage> {
+        let mut req = self
+            .request(reqwest::Method::GET, stream.endpoint())
+            .query(&[("spaceId", &h.space_id), ("epoch", &h.epoch)]);
+        if let Some(c) = cursor {
+            req = req.query(&[("cursor", c)]);
+        }
+        self.response(req).await
+    }
 }
 
 /// DB 回调包含代次检查；测试可注入内存库。每页事务与每次确认独立提交，失败从断点恢复。
@@ -667,12 +732,14 @@ enum ExchangeProgress {
     Connecting,
     Uploading { uploaded: usize, total: usize },
     Downloading { records: usize, pages: usize },
+    ServiceTiers,
     Recovering,
 }
 impl SyncProgress {
     fn exchange(&mut self, event: ExchangeProgress) {
         match event {
             ExchangeProgress::Connecting => self.phase = SyncPhase::Connecting,
+            ExchangeProgress::ServiceTiers => self.phase = SyncPhase::ServiceTiers,
             ExchangeProgress::Uploading { uploaded, total } => {
                 self.phase = SyncPhase::Uploading;
                 self.uploaded_records = uploaded;
@@ -801,9 +868,74 @@ async fn exchange_progress<T: Transport>(
         &mut downloaded,
     )
     .await?;
+    if h.capabilities.iter().any(|c| c == SERVICE_TIERS) {
+        progress(ExchangeProgress::ServiceTiers)?;
+        exchange_tiers(transport, &h, TierStream::Legacy, &device.device_id, &mut db).await?;
+        if h.capabilities.iter().any(|c| c == SERVICE_TIER_SAMPLES) {
+            exchange_tiers(transport, &h, TierStream::Sampling, &device.device_id, &mut db).await?;
+        }
+    }
     let _ = profile; // 空间只由上层的固定 DB 回调选择，服务端不能控制本地存储命名空间。
     db(DbAction::Finish)?;
     Ok(())
+}
+
+// Tier annotations have their own acknowledgements and checkpoint. An older client's
+// usage cursor may already be past every event that is being backfilled.
+async fn exchange_tiers<T: Transport>(
+    transport: &T,
+    h: &Handshake,
+    stream: TierStream,
+    device: &str,
+    db: &mut impl FnMut(DbAction) -> Result<DbReply>,
+) -> Result<()> {
+    let check = |batch: &TierBatch| {
+        if batch.space_id == h.space_id && batch.epoch == h.epoch {
+            Ok(())
+        } else {
+            Err("sync_reset_required".to_string())
+        }
+    };
+    loop {
+        let DbReply::Tiers(mut sent) = db(DbAction::PendingTiers(stream))? else {
+            return Err("sync_protocol_invalid".into());
+        };
+        if sent.is_empty() {
+            break;
+        }
+        let mut ack = transport.push_tiers(h, stream, device, &sent).await?;
+        check(&ack)?;
+        sent.sort();
+        ack.tiers.sort();
+        if sent != ack.tiers {
+            return Err("sync_protocol_invalid".into());
+        }
+        db(DbAction::AckTiers(stream, sent))?;
+    }
+    let DbReply::TierCursor(mut cursor) = db(DbAction::TierCursor(stream))? else {
+        return Err("sync_protocol_invalid".into());
+    };
+    let mut seen = std::collections::HashSet::new();
+    if let Some(c) = &cursor {
+        seen.insert(c.clone());
+    }
+    loop {
+        let page = transport.tier_changes(h, stream, cursor.as_deref()).await?;
+        check(&page.batch)?;
+        if page.batch.tiers.len() > MAX_RECORDS
+            || page.next_cursor.is_empty()
+            || page.next_cursor.len() > 4096
+            || (page.has_more
+                && (page.batch.tiers.is_empty() || !seen.insert(page.next_cursor.clone())))
+        {
+            return Err("sync_protocol_invalid".into());
+        }
+        cursor = Some(page.next_cursor.clone());
+        db(DbAction::TierPage(stream, page.batch.tiers, page.next_cursor))?;
+        if !page.has_more {
+            return Ok(());
+        }
+    }
 }
 
 // 上传确认不能推进下载游标；恢复与过滤下载共用计数，每页提交后才计入。
@@ -901,11 +1033,17 @@ pub enum DbAction {
     Ack(Vec<WireRecord>),
     DownloadState,
     Page(Page, bool),
+    PendingTiers(TierStream),
+    AckTiers(TierStream, Vec<TierFact>),
+    TierCursor(TierStream),
+    TierPage(TierStream, Vec<TierFact>, String),
     Finish,
 }
 pub enum DbReply {
     Done,
     Pending(Vec<WireRecord>),
+    Tiers(Vec<TierFact>),
+    TierCursor(Option<String>),
     Count(usize),
     DownloadState {
         cursor: Option<String>,
@@ -935,6 +1073,10 @@ pub fn apply_action(s: &mut store::Store, profile: &str, action: DbAction) -> Re
                 exclude_self_ready,
             )?;
         }
+        DbAction::PendingTiers(stream) => return Ok(DbReply::Tiers(s.pending_tiers(profile, stream)?)),
+        DbAction::AckTiers(stream, facts) => s.acknowledge_tiers(profile, stream, &facts)?,
+        DbAction::TierCursor(stream) => return Ok(DbReply::TierCursor(s.tier_cursor(profile, stream)?)),
+        DbAction::TierPage(stream, facts, cursor) => s.apply_tiers(profile, stream, &facts, &cursor)?,
         DbAction::Finish => s.finish(profile)?,
     }
     Ok(DbReply::Done)
@@ -1088,16 +1230,17 @@ pub async fn query(
         };
         let count = files.len();
         let profile = cfg.profile()?;
-        let records = checked(generation, || {
+        let (records, tiers) = checked(generation, || {
             store::with_store(|s| {
                 if scan {
                     s.ingest(files)?;
                 }
-                s.records(&profile)
+                Ok((s.records(&profile)?, s.tiers(&profile)?))
             })
         })?;
         let (groups, sessions) = store::group_usage_rows(
             records,
+            &tiers,
             &device_ids,
             &TimeRange::new(days, since_ms, until_ms),
         );

@@ -39,6 +39,11 @@ const ERRORS = {
   claude_desktop_snapshot_too_large: "linkedClientUi.desktopLoginDataIsTooLargeTo",
   codex_auth_store_unsupported: "linkedClientUi.theCurrentCodexAuthenticationStorageModeCannot",
   codex_keyring_unavailable: "linkedClientUi.couldNotAccessTheCodexSystemCredential",
+  codex_keyring_locked: "clients.unlockKeyring",
+  client_profile_state_failed: "clients.profileStateFailed",
+  client_profile_restore_failed: "clients.profileRestoreFailed",
+  client_profile_login_mismatch: "clients.profileLoginMismatch",
+  clients_close_other_profiles: "clients.closeOtherProfiles",
   codex_auth_rollback_failed: "linkedClientUi.couldNotRestoreTheCodexLoginCheck",
   opencode_v2_required: "linkedClientUi.opencodeV2IsRequired",
   opencode_gui_is_not_cli: "linkedClientUi.theCliPathPointsToTheDesktop",
@@ -52,6 +57,38 @@ export function clientError(error) {
   const text = errorCode(error);
   if (text.startsWith("codex_refresh_denied")) return translate("linkedClientUi.credentialsCouldNotBeRenewedAuthorizeAgain");
   return (ERRORS[text] && translate(ERRORS[text])) || resetError(error);
+}
+
+export async function switchCursorProfile(modal, id, status) {
+  const run = (action, id) => invoke("cursor_profile_switch", { action, id, closeDesktop: !!status.running });
+  try {
+    if (status.profile?.state === "pending") {
+      if (!status.profile.recoveryRequired) {
+        modal.finish(false, translate("linkedClientUi.anotherLocalOperationIsRunningForThis"));
+        return;
+      }
+      const recover = await modal.toConfirm({ body: translate("clients.profileRecovery"),
+        confirmText: translate("accounts.restoreOriginalLogin"), danger: true });
+      if (!recover) { modal.close(); return; }
+      await run("cancel", status.profile.operationId);
+      modal.finish(true, translate("accounts.restoreOriginalLogin"));
+      return;
+    }
+    const confirmed = await modal.toConfirm({ body: translate(status.running
+      ? "accounts.cursorIsRunningSwitchingAccountsWillClose" : "accounts.useThisAccountForTheLocalLogin"),
+      confirmText: translate(status.running ? "accounts.closeAndSwitch" : "tray.switch"), danger: !!status.running });
+    if (!confirmed) { modal.close(); return; }
+    const result = await run("start", id);
+    if (result.state === "pending") {
+      const signedIn = await modal.toConfirm({ body: translate("clients.finishCursorBinding"),
+        confirmText: translate("clients.confirmLogin") });
+      await run(signedIn ? "finish" : "cancel", result.id);
+      if (!signedIn) { modal.close(); return; }
+    }
+    modal.finish(true, translate("accounts.accountSwitchedAndCursorStarted"));
+  } catch (error) {
+    modal.finish(false, clientError(error));
+  }
 }
 function action(view, label, className = "primary") {
   const button = document.createElement("button");

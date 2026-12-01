@@ -483,6 +483,10 @@ pub async fn backup_import_apply(
     let SettingsImport { imported_ids, added, skipped_exists, skipped_invalid, live_identities } =
         crate::opencode_local::with_client_config_update(|| {
         let _claude_lease = crate::linked_clients::lease("claude")?;
+        #[cfg(target_os = "linux")]
+        let _cursor_lease = crate::linked_clients::lease("cursor")?;
+        #[cfg(target_os = "linux")]
+        crate::desktop_profiles::Client::Cursor.ensure_idle()?;
         crate::claude_desktop::ensure_idle()?;
             if has_sync_config {
                 crate::codex_sync::update_configuration(import_settings)

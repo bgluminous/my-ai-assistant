@@ -122,6 +122,8 @@ fn password(key: &keyring::Entry) -> Result<Option<String>, String> {
     match key.get_password() {
         Ok(v) => Ok(Some(v)),
         Err(keyring::Error::NoEntry) => Ok(None),
+        #[cfg(target_os = "linux")]
+        Err(keyring::Error::NoStorageAccess(_)) => Err("codex_keyring_locked".into()),
         Err(_) => Err("codex_keyring_unavailable".into()),
     }
 }
@@ -326,7 +328,12 @@ pub fn clear() -> Result<(), String> {
     store()?.write(None)
 }
 pub fn revision() -> Result<Option<String>, String> {
-    read()?
+    let store = store()?;
+    // Secret Service may present an unlock prompt. Only foreground account
+    // operations should request it, never the periodic file-change watcher.
+    #[cfg(target_os = "linux")]
+    if store.mode != Mode::File { return Ok(None); }
+    store.read()?
         .map(|v| {
             serde_json::to_vec(&v)
                 .map(|b| format!("{:x}", Sha256::digest(b)))

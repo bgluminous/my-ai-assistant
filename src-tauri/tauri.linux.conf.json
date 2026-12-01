@@ -1,0 +1,13 @@
+{
+  "bundle": {
+    "targets": ["appimage", "deb", "rpm"],
+    "linux": {
+      "deb": {
+        "depends": ["libssl3", "xdg-utils", "pkexec | policykit-1"]
+      },
+      "rpm": {
+        "depends": ["openssl-libs", "xdg-utils", "polkit"]
+      }
+    }
+  }
+}

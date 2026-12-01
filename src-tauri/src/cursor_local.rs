@@ -1,9 +1,5 @@
-//! 本地 Cursor 客户端集成：可执行文件路径配置与自动检测、进程检测、优雅关闭、启动，
-//! 以及把某个已保存的 Cursor 账户 token 写入本地 Cursor 认证库（state.vscdb），
-//! 实现免浏览器切换登录。同时支持 Windows 与 macOS。
-//!
-//! 跨平台策略：全部用 `cfg!(...)` 运行时布尔判断分支，而非 `#[cfg(...)]` 条件编译，
-//! 这样两个平台的分支都参与编译，在 Windows 上 `cargo check` 也能检查 macOS 分支。
+//! Cursor 客户端探测、运行管理及账户切换。Linux 在官方客户端内登录独立配置，
+//! Windows 和 macOS 沿用本机认证库。
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -55,6 +51,14 @@ fn auth_db_path() -> Result<PathBuf, String> {
 }
 
 /// 常见安装位置候选（按优先级排列，不检查存在性）。
+#[cfg(target_os = "linux")]
+fn detect_candidates() -> Vec<PathBuf> {
+    crate::local_client::linux::candidates(
+        &["/usr/share/cursor/cursor", "/opt/Cursor/cursor", "/opt/cursor/cursor", "/usr/bin/cursor"],
+        "cursor", "Cursor")
+}
+
+#[cfg(not(target_os = "linux"))]
 fn detect_candidates() -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     if cfg!(target_os = "windows") {
@@ -80,17 +84,20 @@ fn detect_candidates() -> Vec<PathBuf> {
 }
 
 /// 解析实际使用的 Cursor 可执行文件：手动配置优先（存在才算数），否则自动搜索候选路径。
-fn resolve_exe_path() -> Result<PathBuf, String> {
+pub(crate) fn resolve_exe_path() -> Result<PathBuf, String> {
     let configured = current().exe_path.trim().to_string();
     if !configured.is_empty() {
         let p = PathBuf::from(&configured);
+        #[cfg(target_os = "linux")]
+        return crate::local_client::valid_desktop_path(&p).then_some(p).ok_or_else(|| "cursor_exe_invalid".into());
+        #[cfg(not(target_os = "linux"))]
         if p.exists() {
             return Ok(p);
         }
     }
     detect_candidates()
         .into_iter()
-        .find(|p| p.exists())
+        .find(|p| if cfg!(target_os = "linux") { crate::local_client::valid_desktop_path(p) } else { p.exists() })
         .ok_or_else(|| "cursor_exe_not_found".to_string())
 }
 
@@ -115,14 +122,25 @@ fn is_cursor_process(p: &process::ProcessInfo) -> bool {
 }
 
 /// 刷新进程列表后判断是否存在正在运行的 Cursor 进程。
-fn is_cursor_running() -> bool {
+pub(crate) fn is_cursor_running() -> bool {
+    #[cfg(target_os = "linux")]
+    return resolve_exe_path().is_ok_and(|exe| !crate::local_client::linux::desktop_pids(&exe, &["Cursor", "cursor"]).is_empty());
+    #[cfg(not(target_os = "linux"))]
     process::list_processes().iter().any(is_cursor_process)
 }
 
 /// 关闭所有 Cursor 进程：先请求整体优雅退出（给主进程有序收尾的机会，避免下次启动
 /// 弹"意外终止"崩溃提示），约 8 秒超时后强制结束兜底，再等约 3 秒确认。
 /// 命令退出码一律忽略，以进程是否消失为准。返回最终是否已完全关闭。
-fn close_cursor() -> bool {
+#[cfg(target_os = "linux")]
+pub(crate) fn close_cursor() -> bool {
+    let Ok(exe) = resolve_exe_path() else { return false };
+    let roots = crate::local_client::linux::desktop_pids(&exe, &["Cursor", "cursor"]);
+    crate::local_client::close_family(&roots, || crate::local_client::kill_pids(&roots, false))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn close_cursor() -> bool {
     if !is_cursor_running() {
         return true;
     }
@@ -157,6 +175,9 @@ fn launch_cursor() -> bool {
     let Ok(exe) = resolve_exe_path() else {
         return false;
     };
+    #[cfg(target_os = "linux")]
+    return crate::desktop_profiles::Client::Cursor.launch_selected(&exe);
+    #[cfg(not(target_os = "linux"))]
     if cfg!(target_os = "windows") {
         launch_detached_windows(&exe)
     } else if cfg!(target_os = "macos") {
@@ -363,6 +384,15 @@ pub fn cursor_client_get() -> Result<CursorClientView, String> {
 pub fn cursor_client_set(exe_path: String) -> Result<CursorClientView, String> {
     let _operation = crate::operations::begin()?;
     let exe_path = exe_path.trim().to_string();
+    #[cfg(target_os = "linux")]
+    let _lease = crate::linked_clients::lease("cursor")?;
+    #[cfg(target_os = "linux")]
+    {
+        crate::desktop_profiles::Client::Cursor.ensure_idle()?;
+        if !exe_path.is_empty() && !crate::local_client::valid_desktop_path(Path::new(&exe_path)) {
+            return Err("cursor_exe_invalid".into());
+        }
+    }
     if !exe_path.is_empty() && !Path::new(&exe_path).exists() {
         return Err("cursor_exe_invalid".into());
     }
@@ -409,6 +439,15 @@ fn is_blacklisted(name: &str) -> bool {
 /// 扫描起点：Windows 为所有存在的盘符根；macOS 为应用目录、用户主目录与已挂载卷。
 fn scan_roots() -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
+    #[cfg(target_os = "linux")]
+    {
+        roots.extend([PathBuf::from("/opt"), PathBuf::from("/usr/share/cursor")]);
+        if let Some(home) = paths::home_dir() { roots.extend([home.join("Applications"), home.join(".local/bin")]); }
+        roots.extend(detect_candidates().into_iter().filter(|p| crate::local_client::linux::executable(p))
+            .filter_map(|p| p.parent().map(Path::to_owned)));
+        roots.sort();
+        roots.dedup();
+    }
     if cfg!(target_os = "windows") {
         for c in b'A'..=b'Z' {
             let p = PathBuf::from(format!("{}:\\", c as char));
@@ -437,7 +476,9 @@ fn scan_roots() -> Vec<PathBuf> {
 /// 追加命中路径并去重（不分大小写）；新加入返回 true。
 fn push_unique(found: &mut Vec<String>, path: &Path) -> bool {
     let s = path.to_string_lossy().to_string();
-    if found.iter().any(|f| f.eq_ignore_ascii_case(&s)) {
+    if found.iter().any(|f| if cfg!(target_os = "linux") {
+        crate::local_client::same_path(Path::new(f), path)
+    } else { f.eq_ignore_ascii_case(&s) }) {
         false
     } else {
         found.push(s);
@@ -568,7 +609,7 @@ fn step_blocking(app: AppHandle, restart: bool) -> StepResult {
                     }
                     continue; // 命中 .app，不深入其内部
                 }
-            } else if ft.is_file() && name.eq_ignore_ascii_case("Cursor.exe") {
+            } else if (ft.is_file() || cfg!(target_os = "linux") && ft.is_symlink()) && scan_candidate(&entry.path(), &name) {
                 if push_unique(&mut state.found, &entry.path()) {
                     hit = Some(entry.path().to_string_lossy().to_string());
                 }
@@ -604,6 +645,14 @@ fn step_blocking(app: AppHandle, restart: bool) -> StepResult {
     }
 }
 
+fn scan_candidate(path: &Path, name: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    return (name.eq_ignore_ascii_case("cursor") || crate::local_client::linux::appimage_named(path, "Cursor"))
+        && crate::local_client::linux::executable(path);
+    #[cfg(not(target_os = "linux"))]
+    { let _ = path; name.eq_ignore_ascii_case("Cursor.exe") }
+}
+
 /// 推进一步扫描：restart=true 从头开始，false 从上次命中处继续；命中即返回并暂停。
 /// 进度经 "cursor-scan-progress" 事件上报。重活放阻塞线程池执行。
 #[tauri::command]
@@ -625,22 +674,35 @@ pub fn cursor_client_scan_cancel() {
 
 /// 查询本地 Cursor 客户端状态（不涉及账户，不因账户问题报错）。
 #[tauri::command]
-pub async fn cursor_client_status() -> Result<ClientStatus, String> {
+pub async fn cursor_client_status() -> Result<serde_json::Value, String> {
     let _operation = crate::operations::begin()?;
     let exe_path = resolve_exe_path()
         .ok()
         .map(|p| p.to_string_lossy().to_string());
-    Ok(ClientStatus {
+    let status = json!(ClientStatus {
         running: is_cursor_running(),
         exe_configured: exe_path.is_some(),
         exe_path,
-    })
+    });
+    #[cfg(target_os = "linux")]
+    {
+        let mut status = status;
+        status["profileSwitch"] = json!(true);
+        status["profile"] = crate::desktop_profiles::Client::Cursor.status(None)?;
+        return Ok(status);
+    }
+    #[cfg(not(target_os = "linux"))]
+    Ok(status)
 }
 
 /// 关闭本地 Cursor（优雅退出 + 强制兜底 + 轮询确认），最长约 11 秒。
 #[tauri::command]
 pub async fn cursor_client_close() -> Result<CloseResult, String> {
     let _operation = crate::operations::begin()?;
+    #[cfg(target_os = "linux")]
+    let _lease = crate::linked_clients::lease("cursor")?;
+    #[cfg(target_os = "linux")]
+    crate::desktop_profiles::Client::Cursor.ensure_idle()?;
     // 轮询会阻塞较久，放到阻塞线程池执行，避免占用异步运行时工作线程。
     let closed = tauri::async_runtime::spawn_blocking(close_cursor)
         .await
@@ -650,11 +712,48 @@ pub async fn cursor_client_close() -> Result<CloseResult, String> {
 
 /// 启动本地 Cursor。找不到可执行文件时 launched=false（不报错）。
 #[tauri::command]
-pub fn cursor_client_launch() -> Result<LaunchResult, String> {
-    let _operation = crate::operations::begin()?;
-    Ok(LaunchResult {
-        launched: launch_cursor(),
+pub async fn cursor_client_launch() -> Result<LaunchResult, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let _operation = crate::operations::begin()?;
+        #[cfg(target_os = "linux")]
+        let _lease = crate::linked_clients::lease("cursor")?;
+        #[cfg(target_os = "linux")]
+        crate::desktop_profiles::Client::Cursor.ensure_idle()?;
+        Ok(LaunchResult {
+            launched: launch_cursor(),
+        })
     })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProfileAction { Start, Finish, Cancel }
+
+#[tauri::command]
+pub async fn cursor_profile_switch(id: String, action: ProfileAction, close_desktop: bool) -> Result<serde_json::Value, String> {
+    #[cfg(target_os = "linux")]
+    {
+        use crate::desktop_profiles::Client;
+        let operation = crate::operations::begin()?;
+        let _lease = crate::linked_clients::lease("cursor")?;
+        let result = tauri::async_runtime::spawn_blocking(move || match action {
+            ProfileAction::Start => {
+                let bound = Client::Cursor.status(Some(&id))?["state"] == "bound";
+                let result = Client::Cursor.begin(id, close_desktop)?;
+                if bound {
+                    Client::Cursor.finish(result["id"].as_str().ok_or("client_profile_state_failed")?, true)
+                } else { Ok(result) }
+            }
+            ProfileAction::Finish => Client::Cursor.finish(&id, true),
+            ProfileAction::Cancel => Client::Cursor.cancel(&id),
+        }).await.map_err(|_| "client_profile_state_failed")??;
+        if let Some(id) = result["id"].as_str() { Client::Cursor.expire_later(id.into(), operation)?; }
+        Ok(result)
+    }
+    #[cfg(not(target_os = "linux"))]
+    { let _ = (id, action, close_desktop); Err("unsupported_platform".into()) }
 }
 
 /// 从账户解析邮箱：优先 status.email（字符串），否则若 note 形似邮箱（含 '@'）用 note。

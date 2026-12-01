@@ -1,5 +1,8 @@
 //! GPT 用量存档与 v1 线格式。原日志路径只用于本地旧日志身份表，不进入同步记录。
 use crate::{codex::ParsedFile, paths, pricing::TokenRow, session_scan::TimeRange};
+#[path = "codex_store_tiers.rs"]
+mod tiers;
+use crate::codex::tier::{ObservedTiers, Tier};
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -7,6 +10,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Mutex, OnceLock};
+pub use tiers::{TierFact, TierStream};
 
 pub const MAX_RECORDS: usize = 500;
 pub const MAX_BYTES: usize = 1_048_576;
@@ -229,6 +233,7 @@ impl Store {
         if version.as_deref().is_some_and(|v| v != "1") {
             return Err("sync_store_version".into());
         }
+        tiers::init(&db)?;
         db.execute("INSERT OR IGNORE INTO meta VALUES ('schema','1')", [])
             .map_err(db_err)?;
         let id = random_id()?;
@@ -265,11 +270,11 @@ impl Store {
                     .map_err(db_err)?
                 }
             };
-            let mut records = vec![Record::Session {
+            let mut records = vec![(Record::Session {
                 session_id: id.clone(),
                 forked_from_id: file.forked_from_id,
                 created_at: file.created.map(|t| t.timestamp_millis()),
-            }];
+            }, Default::default())];
             let mut occurrences = HashMap::<String, u32>::new();
             for row in file.rows {
                 let numbers = [row.row.input, row.row.cache_read, row.row.output];
@@ -301,17 +306,19 @@ impl Store {
                     }
                     *n += 1;
                 }
-                records.push(record);
+                records.push((record, row.attribution.tiers));
             }
-            for record in records {
+            for (record, tiers) in records {
                 if record.validate().is_err() {
                     continue;
                 }
+                let record_id = record.id();
+                tiers::archive(&tx, &record_id, tiers)?;
                 added += tx
                     .execute(
                         "INSERT OR IGNORE INTO local_records VALUES (?1,?2)",
                         params![
-                            record.id(),
+                            record_id,
                             serde_json::to_string(&record).map_err(json_err)?
                         ],
                     )
@@ -357,11 +364,13 @@ impl Store {
         tx.execute("DELETE FROM acks WHERE profile=?1", [profile])
             .map_err(db_err)?;
         save_download_mode(&tx, profile, false)?;
+        tiers::reset(&tx, profile)?;
         // 空间身份变化不得把旧空间缓存混入新空间。单纯服务重建则保留历史，重新确认本机记录。
         if old
             .as_ref()
             .is_some_and(|(s, _)| s.as_deref() != Some(space))
         {
+            tiers::clear_space(&tx, profile)?;
             tx.execute("DELETE FROM remote_records WHERE profile=?1", [profile])
                 .map_err(db_err)?;
             tx.execute("DELETE FROM devices WHERE profile=?1", [profile])
@@ -429,6 +438,7 @@ impl Store {
     }
     pub fn reset_sync(&mut self, profile: &str) -> Result<()> {
         let tx = self.db.transaction().map_err(db_err)?;
+        tiers::reset(&tx, profile)?;
         tx.execute("DELETE FROM acks WHERE profile=?1", [profile])
             .map_err(db_err)?;
         save_download_mode(&tx, profile, false)?;
@@ -561,6 +571,7 @@ impl Store {
         if device == own {
             removed += tx.execute("DELETE FROM local_records WHERE json_extract(body,'$.kind')='usage' AND id IN (SELECT id FROM acks WHERE profile=?1)",[profile]).map_err(db_err)?;
         }
+        tiers::clear_device(&tx, profile, device == own)?;
         // 保留会话关系和未上传明细。下次同步从头重放，不能跳过刚被清理的历史。
         save_download_mode(&tx, profile, false)?;
         tx.execute("UPDATE profiles SET cursor=NULL WHERE id=?1", [profile])
@@ -591,6 +602,7 @@ pub fn with_store<T>(f: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
 /// 全量关系图先确定规范事件与全部来源，再按所选设备划分互斥分项。None 表示多台所选设备共有。
 pub fn group_usage_rows(
     records: Vec<(String, WireRecord)>,
+    tiers: &HashMap<String, ObservedTiers>,
     selected: &[String],
     range: &TimeRange,
 ) -> (BTreeMap<Option<String>, Vec<TokenRow>>, usize) {
@@ -665,7 +677,13 @@ pub fn group_usage_rows(
             d.clone(),
         )
     });
-    let mut canonical = BTreeMap::<String, (TokenRow, BTreeSet<String>, String)>::new();
+    struct CanonicalUsage {
+        row: TokenRow,
+        devices: BTreeSet<String>,
+        session_id: String,
+        tiers: ObservedTiers,
+    }
+    let mut canonical = BTreeMap::<String, CanonicalUsage>::new();
     for (d, r) in events {
         if let Record::Usage {
             session_id,
@@ -678,33 +696,39 @@ pub fn group_usage_rows(
             ..
         } = r.record
         {
+            let observations = tiers.get(&r.record_id);
             let key = total_usage
                 .map(|t| format!("{}:{t:?}", lineage(&session_id).0))
                 .unwrap_or(r.record_id);
-            canonical
-                .entry(key)
-                .or_insert_with(|| {
-                    (
-                        TokenRow {
-                            model,
-                            input: input_tokens as f64,
-                            cache_read: cache_read_tokens as f64,
-                            output: output_tokens as f64,
-                            cache_write: 0.0,
-                            actual_cents: 0.0,
-                            timestamp_ms,
-                        },
-                        BTreeSet::new(),
-                        session_id,
-                    )
-                })
-                .1
-                .insert(d);
+            let event = canonical.entry(key).or_insert_with(|| CanonicalUsage {
+                row: TokenRow {
+                    model,
+                    input: input_tokens as f64,
+                    cache_read: cache_read_tokens as f64,
+                    output: output_tokens as f64,
+                    cache_write: 0.0,
+                    actual_cents: 0.0,
+                    timestamp_ms,
+                },
+                devices: BTreeSet::new(),
+                session_id,
+                tiers: ObservedTiers::default(),
+            });
+            event.devices.insert(d);
+            if let Some(observed) = observations {
+                event.tiers.merge(*observed);
+            }
         }
     }
     let mut groups = BTreeMap::<Option<String>, Vec<TokenRow>>::new();
     let mut selected_sessions = BTreeSet::new();
-    for (_, (row, devices, id)) in canonical {
+    for CanonicalUsage {
+        mut row,
+        devices,
+        session_id,
+        tiers,
+    } in canonical.into_values()
+    {
         if !range.contains(row.timestamp_ms.and_then(DateTime::from_timestamp_millis)) {
             continue;
         }
@@ -719,8 +743,9 @@ pub fn group_usage_rows(
         } else {
             Some(first)
         };
+        row.model = Tier::model(&row.model, tiers.resolved());
         groups.entry(device).or_default().push(row);
-        selected_sessions.insert(id);
+        selected_sessions.insert(session_id);
     }
     (groups, selected_sessions.len())
 }
@@ -732,7 +757,7 @@ pub fn aggregate_rows(
     range: &TimeRange,
 ) -> (Vec<TokenRow>, usize) {
     let selected = device.map(str::to_owned);
-    let (groups, sessions) = group_usage_rows(records, selected.as_slice(), range);
+    let (groups, sessions) = group_usage_rows(records, &HashMap::new(), selected.as_slice(), range);
     (groups.into_values().flatten().collect(), sessions)
 }
 

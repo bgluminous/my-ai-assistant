@@ -96,7 +96,8 @@ pub async fn local_clients_switch(
     if running && !close_desktop {
         return Err("client_close_required".into());
     }
-    if running {
+    // The Linux Claude profile transaction records the original window before closing it.
+    if running && !(cfg!(target_os = "linux") && kind == "claude") {
         let k = kind.clone();
         let closed = tauri::async_runtime::spawn_blocking(move || match k.as_str() {
             "codex" => codex_local::close_desktop(),

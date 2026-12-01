@@ -10,12 +10,16 @@ use crate::main_window;
 use crate::ui_language::{self, Language};
 
 struct MenuLabels {
+    #[cfg(target_os = "linux")]
+    panel: MenuItem<tauri::Wry>,
     show: MenuItem<tauri::Wry>,
     quit: MenuItem<tauri::Wry>,
 }
 
 pub fn update_language(app: &AppHandle, language: &Language) {
     if let Some(items) = app.try_state::<MenuLabels>() {
+        #[cfg(target_os = "linux")]
+        let _ = items.panel.set_text(language.text("tray.title"));
         let _ = items.show.set_text(language.text("tray.showMain"));
         let _ = items.quit.set_text(language.text("tray.quit"));
     }
@@ -141,14 +145,27 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
     let language = ui_language::initialize(app);
     let show = MenuItem::with_id(app, "show", language.text("tray.showMain"), true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", language.text("tray.quit"), true, None::<&str>)?;
+    #[cfg(target_os = "linux")]
+    let panel = MenuItem::with_id(app, "panel", language.text("tray.title"), true, None::<&str>)?;
+    #[cfg(target_os = "linux")]
+    let menu = Menu::with_items(app, &[&panel, &show, &quit])?;
+    #[cfg(not(target_os = "linux"))]
     let menu = Menu::with_items(app, &[&show, &quit])?;
-    app.manage(MenuLabels { show, quit });
 
     let mut builder = TrayIconBuilder::with_id("main-tray")
         .menu(&menu)
-        .show_menu_on_left_click(false)
+        .show_menu_on_left_click(cfg!(target_os = "linux"))
         .tooltip(language.text("app.title"))
         .on_menu_event(|app, event| match event.id.as_ref() {
+            #[cfg(target_os = "linux")]
+            "panel" => {
+                if let Some(panel) = app.get_webview_window("tray") {
+                    // Wayland positions the window itself; there are no tray click coordinates.
+                    let _ = panel.center();
+                    let _ = panel.show();
+                    let _ = panel.set_focus();
+                }
+            }
             "show" => main_window::show(app),
             "quit" if !crate::operations::paused() => app.exit(0),
             _ => {}
@@ -170,5 +187,50 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
         builder = builder.icon(icon.clone());
     }
     builder.build(app)?;
+    app.manage(MenuLabels {
+        #[cfg(target_os = "linux")]
+        panel,
+        show, quit,
+    });
     Ok(())
+}
+
+/// A successfully created AppIndicator may still have no desktop host (stock GNOME).
+pub fn available(_app: &AppHandle) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use gio::prelude::*;
+        if _app.tray_by_id("main-tray").is_none() { return false; }
+        let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else {
+            return false;
+        };
+        let watcher = "org.kde.StatusNotifierWatcher";
+        return bus.call_sync(Some(watcher), "/StatusNotifierWatcher",
+            "org.freedesktop.DBus.Properties", "Get",
+            Some(&(watcher, "IsStatusNotifierHostRegistered").to_variant()), None,
+            gio::DBusCallFlags::NO_AUTO_START, 600, gio::Cancellable::NONE)
+            .ok().and_then(|v| v.get::<(gio::glib::Variant,)>())
+            .and_then(|(value,)| value.get::<bool>()).unwrap_or(false);
+    }
+    #[cfg(not(target_os = "linux"))]
+    true
+}
+
+#[cfg(target_os = "linux")]
+pub fn watch_host(app: &AppHandle) {
+    let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else { return };
+    let watcher = "org.kde.StatusNotifierWatcher";
+    let show_if_hidden = |app: &AppHandle| {
+        if app.get_webview_window(main_window::LABEL).is_some_and(|w| w.is_visible().ok() == Some(false)) {
+            main_window::show(app);
+        }
+    };
+    let handle = app.clone();
+    gio::bus_watch_name_on_connection(&bus, watcher, gio::BusNameWatcherFlags::NONE, |_, _, _| {},
+        move |_, _| show_if_hidden(&handle));
+    let handle = app.clone();
+    bus.signal_subscribe(Some(watcher), Some(watcher), Some("StatusNotifierHostUnregistered"),
+        Some("/StatusNotifierWatcher"), None, gio::DBusSignalFlags::NONE, move |_, _, _, _, _, _| {
+            if !available(&handle) { show_if_hidden(&handle); }
+        });
 }

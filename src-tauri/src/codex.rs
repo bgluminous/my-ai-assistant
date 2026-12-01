@@ -1,3 +1,6 @@
+#[path = "codex_tier.rs"]
+pub(crate) mod tier;
+
 use chrono::{DateTime, TimeZone, Utc};
 use serde::Serialize;
 use serde_json::Value;
@@ -552,6 +555,7 @@ pub(crate) struct CachedRow {
     pub ts: Option<DateTime<Utc>>,
     /// 累计计数器快照；老版本日志没有 total_token_usage 时为 None，这类记录不参与去重。
     pub key: Option<UsageKey>,
+    pub attribution: tier::Attribution,
     pub row: TokenRow,
 }
 
@@ -592,6 +596,9 @@ fn parse_file(path: &std::path::Path) -> ParsedFile {
     };
     let mut current_model = String::new();
     let mut identity_taken = false;
+    let mut context = tier::TurnState::default();
+    let mut request = None;
+    let mut counted = std::collections::HashMap::new();
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() {
@@ -606,6 +613,13 @@ fn parse_file(path: &std::path::Path) -> ParsedFile {
         match typ {
             "session_meta" | "turn_context" => {
                 file.had_meta = true;
+                request = None;
+                if typ == "session_meta" {
+                    context.thread = json_str(&payload, "id");
+                    context.turn = None;
+                } else {
+                    context.turn = json_str(&payload, "turn_id");
+                }
                 if typ == "session_meta" && !identity_taken {
                     identity_taken = true;
                     file.thread_id = json_str(&payload, "id");
@@ -620,8 +634,29 @@ fn parse_file(path: &std::path::Path) -> ParsedFile {
                     }
                 }
             }
+            "token_usage_record" => {
+                let attribution = context.attribution(
+                    payload["thread_id"].as_str(),
+                    payload["turn_id"].as_str(),
+                    &current_model,
+                );
+                let total = usage_key(&payload["thread_token_usage"]);
+                request = usage_key(&payload["usage"]).map(|usage| (usage, total, attribution));
+            }
             "event_msg" => {
-                if payload.get("type").and_then(|x| x.as_str()) != Some("token_count") {
+                let event = payload["type"].as_str();
+                if event == Some("thread_settings_applied") {
+                    context.apply(&payload);
+                }
+                if matches!(event, Some("task_started" | "task_complete")) {
+                    request = None;
+                    context.turn = if event == Some("task_started") {
+                        json_str(&payload, "turn_id")
+                    } else {
+                        None
+                    };
+                }
+                if event != Some("token_count") {
                     continue;
                 }
                 let ts = v
@@ -643,11 +678,34 @@ fn parse_file(path: &std::path::Path) -> ParsedFile {
                     } else {
                         current_model.clone()
                     };
+                    let key = payload
+                        .pointer("/info/total_token_usage")
+                        .and_then(usage_key);
+                    let mut attribution = request
+                        .take()
+                        .filter(|(usage, total, tag)| {
+                            tag.turn.is_some() && Some(*usage) == usage_key(last)
+                                && total.zip(key).is_none_or(|(a, b)| a == b)
+                        })
+                        .map(|(_, _, tag)| tag)
+                        .unwrap_or_else(|| {
+                            context.attribution(
+                                context.thread.as_deref(),
+                                context.turn.as_deref(),
+                                &model,
+                            )
+                        });
+                    // Replayed counters can appear after a different turn starts. Keep the original attribution.
+                    if let Some(total) = key {
+                        attribution = counted
+                            .entry((context.thread.clone(), total))
+                            .or_insert(attribution)
+                            .clone();
+                    }
                     file.rows.push(CachedRow {
                         ts,
-                        key: payload
-                            .pointer("/info/total_token_usage")
-                            .and_then(usage_key),
+                        key,
+                        attribution,
                         row: TokenRow {
                             model,
                             input: non_cached,
@@ -746,6 +804,7 @@ pub(crate) fn collect_sessions(home: Option<String>) -> (Vec<(String, ParsedFile
     let mut scanned_roots: Vec<String> = Vec::new();
 
     for root in &roots {
+        let first = files.len();
         let mut root_used = false;
         for sub in ["sessions", "archived_sessions"] {
             let dir = root.join(sub);
@@ -761,6 +820,7 @@ pub(crate) fn collect_sessions(home: Option<String>) -> (Vec<(String, ParsedFile
             }
         }
         if root_used {
+            let _ = tier::apply_feedback(root, &mut files[first..]);
             scanned_roots.push(root.to_string_lossy().to_string());
         }
     }

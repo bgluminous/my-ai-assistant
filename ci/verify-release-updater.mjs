@@ -1,7 +1,7 @@
 // Registration gate: every update resource must be publicly readable and signed.
 import { readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
-import { artifacts, validateManifest, verifySignature } from "./updater-manifest.mjs";
+import { artifacts, validateManifest, verifyPackageFormat, verifySignature } from "./updater-manifest.mjs";
 
 async function download(url, expected, limit, timeout = 30_000) {
   const response = await fetch(url, { signal: AbortSignal.timeout(timeout) });
@@ -40,7 +40,9 @@ try {
   for (const [target, name] of Object.entries(expected)) {
     const signature = (await get(`${name}.sig`, 16 * 1024)).toString().trim();
     if (signature !== manifest.platforms[target].signature) throw Error("E_SIGNATURE_CONTENT");
-    verifySignature(await get(name, 512 * 1024 * 1024, 900_000), signature, config.plugins.updater.pubkey);
+    const bytes = await get(name, 512 * 1024 * 1024, 900_000);
+    verifySignature(bytes, signature, config.plugins.updater.pubkey);
+    verifyPackageFormat(target, bytes);
   }
   console.log("Public updater manifest, downloads, digests and signatures verified.");
 } catch (error) {

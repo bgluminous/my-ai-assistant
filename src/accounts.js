@@ -3,7 +3,7 @@ import { createCodexAuthEditor } from "./codex_auth_editor.js";
 import { createCodexAuthAdder } from "./codex_auth_add.js";
 import { loadAccountList, trackAccountOrder, orderHandle, initRowOrder } from "./account_order.js";
 import { createAccountRefreshScheduler, refreshByProvider } from "./account_refresh.js";
-import { switchLocalClients, bindClaudeDesktop, clientError, startSwitchResultCountdown } from "./linked_client_ui.js";
+import { switchLocalClients, switchCursorProfile, bindClaudeDesktop, clientError, startSwitchResultCountdown } from "./linked_client_ui.js";
 import { createModal } from "./modal.js";
 import { addOpenCode, editOpenCode, switchOpenCode } from "./opencode_ui.js";
 import {
@@ -1406,6 +1406,10 @@ async function onSwitchAccount(id) {
       return;
     }
     const running = !!st.running;
+    if (st.profileSwitch) {
+      await switchCursorProfile(switchModal, id, st);
+      return;
+    }
     const ok = await switchModal.toConfirm(
       running
         ? {
@@ -1515,6 +1519,12 @@ async function onLogoutLocal(kind) {
   switchModal.openBusy(translate("accounts.signOutOfLocal", t.login), translate("accounts.detectingLocal", t.client));
   try {
     const st = await invoke(t.status);
+    if (st.profileSwitch) {
+      const launched = await invoke("cursor_client_launch");
+      switchModal.finish(launched.launched, translate(launched.launched
+        ? "clients.cursorSignOut" : "linkedClientUi.couldNotStartTheClientCheckThe"));
+      return;
+    }
     const running = !!st.running;
     const ok = await switchModal.toConfirm(
       running

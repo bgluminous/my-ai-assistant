@@ -292,6 +292,8 @@ pub fn ui_language_open_folder() -> Result<(), String> {
     }
     let opener = if cfg!(windows) {
         "explorer.exe"
+    } else if cfg!(target_os = "linux") {
+        "xdg-open"
     } else {
         "open"
     };

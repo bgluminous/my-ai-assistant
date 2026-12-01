@@ -5,7 +5,17 @@
 ## 安装
 
 从 [GitHub Releases](https://github.com/bgluminous/my-ai-assistant/releases)
-下载 Windows x64 安装包、便携版或 macOS Apple Silicon 版。安装包未做系统代码签名。
+下载适合操作系统的安装包。Linux x86_64 版以 Ubuntu 22.04 为构建基线。
+
+| Linux 包格式 | 安装方法 |
+| --- | --- |
+| AppImage | 放在可写目录，使用 `chmod +x` 赋予执行权限，在支持 FUSE 的桌面上打开。 |
+| deb | 在 Ubuntu 或 Debian 上执行 `sudo apt install ./my-ai-assistant_<版本>_amd64.deb`。 |
+| RPM | 在 Fedora 上执行 `sudo dnf install ./my-ai-assistant-<版本>-1.x86_64.rpm`。 |
+
+三种包都可在「关于 → 检查更新」中升级。应用会验证同格式更新包的签名，
+deb 和 RPM 还需确认系统授权。失败时可以重试或打开发布页手动安装。
+Windows 和 macOS 安装包未做系统代码签名。
 Windows 需要 [WebView2](https://developer.microsoft.com/microsoft-edge/webview2/)。
 macOS 用户请将应用从 DMG 拖入可写的「应用程序」目录，以便后续更新。
 
@@ -72,6 +82,9 @@ OpenCode 的套餐、授权及历史覆盖范围见[接入说明](opencode-integ
 
 - **ChatGPT 设备**可单选、多选，也能和其他来源一起查看。选择「ChatGPT · 全部设备」
   可查看所有设备。多台所选设备采集到同一条用量时，图表和账单将它计入「多设备共有」一次。
+- ChatGPT 用量按模型区分标准、Fast 和 Ultrafast。首次扫描会从本机 Codex 日志补齐历史档位。
+  采样日志到达前使用线程默认档位，之后按请求的实际采样重新计价。无法确认档位的用量按标准价折算。
+  设备和同步服务端都支持采样同步时，已上传的历史用量也会在各设备上重新计价。
 - **等价费用**按每百万 Token 的模型 API 单价折算。套餐倍数用所选期间的等价费用除以
   已知套餐的完整月费之和。未定价模型仍计入 Token 总数。
 - **原始账单**可查看 Cursor 的逐笔实扣或 OpenCode 的官方记录成本，按模型筛选并导出 CSV。
@@ -81,15 +94,29 @@ OpenCode 的套餐、授权及历史覆盖范围见[接入说明](opencode-integ
   默认单价采用美元标准档，长上下文、分时价格及多模态附加费用的覆盖范围见
   [内置价格表](../src-tauri/resources/pricing.default.json)。
 
+### Linux 本机客户端
+
+在「设置」中自动检测，或填写桌面可执行文件、AppImage 的绝对路径。
+CLI 若安装在桌面会话的 PATH 之外，可单独指定。客户端数据遵循 XDG 目录和各自的配置。
+
+Cursor 和 Claude Desktop 为每个账户使用独立的本机配置。首次切换时，
+请在打开的官方客户端登录所选账户，再回到助手确认。取消会重新打开此前运行的配置。
+这些桌面配置保留在当前设备。Codex 使用其配置的凭据存储，
+选择 Secret Service 时请先解锁桌面密钥环，再导入或切换账户。Linux 后台登录监测只检查文件存储。
+OpenCode V2 通过官方 CLI 授权所选工作区。
+
 ## 托盘
 
-单击托盘图标即可查看额度、切换账户，或在「总览」查看当天用量。双击返回主窗口。
+Linux 使用托盘菜单中的「账户面板」「显示主窗口」和「退出」。
+桌面没有托盘时，静默启动会显示主窗口，关闭主窗口即可退出。
+Windows 和 macOS 可单击托盘图标查看额度、切换账户，或在「总览」查看当天用量。
+双击返回主窗口。
 关闭主窗口后，定时刷新会在托盘继续运行。要结束程序，请在托盘菜单选择「退出」。
 
 ## 配置与数据
 
 - **本机存储。** Windows 数据目录为 `%USERPROFILE%\.xilore\myaiassistant\`，
-  macOS 为 `~/.xilore/myaiassistant/`。`settings.json` 保存账户及设置。
+  Linux 和 macOS 为 `~/.xilore/myaiassistant/`。`settings.json` 保存账户及设置。
   Cursor 和 Claude 的 Token 为明文，ChatGPT 的完整 Auth 和 OpenCode 独立授权使用内置密钥加密。
   请像保管登录凭据一样保管该目录、账户导出和备份文件。
 - **备份与恢复。** 在「设置」导出全量备份时可设置密码。导入时按身份合并账户并应用备份中的设置。
@@ -112,6 +139,13 @@ OpenCode 的套餐、授权及历史覆盖范围见[接入说明](opencode-integ
 前端位于 `src/`，Tauri 2 的 Rust 后端位于 `src-tauri/`。
 从源码运行需要 Node.js 20.19+ 和 Rust。Windows 需安装 Visual Studio Build Tools 的
 「使用 C++ 的桌面开发」组件和 Windows SDK。macOS 需先执行 `xcode-select --install`。
+
+在 Ubuntu 22.04 x86_64 上构建 Linux 版前，先安装桌面和打包依赖。
+
+```bash
+sudo apt install build-essential pkg-config libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
+  librsvg2-dev libdbus-1-dev libssl-dev libxdo-dev patchelf file rpm xdg-utils
+```
 
 ```bash
 npm install

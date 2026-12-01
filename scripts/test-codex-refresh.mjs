@@ -477,7 +477,7 @@ test("GPT cache broadcasts redraw the Tray without fetching other sources", asyn
   f.api.choose("overview");
   await f.api.loadOverview();
   const before = f.calls.length;
-  await f.broadcast("usage-cache-changed", { key: "usage-cache:v8:scan2:all::", origin: "another-window" });
+  await f.broadcast("usage-cache-changed", { key: "usage-cache:v8:scan4:all::", origin: "another-window" });
   assert.equal(f.calls.length, before);
 });
 

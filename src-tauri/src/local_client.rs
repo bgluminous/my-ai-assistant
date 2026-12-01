@@ -1,11 +1,11 @@
 //! 本机客户端（Cursor / ChatGPT / Claude Desktop）集成的共享部分：探测、关闭、启动用到的
 //! 平台工具，以及三个客户端模块向前端返回的同构结果类型。
-//!
-//! 跨平台策略与各客户端模块一致：路径 / 进程判断用 `cfg!(...)` 运行时分支，两个平台的分支
-//! 都参与编译；只有必须调用 Windows 专用 API 的地方才用 `#[cfg(windows)]` 条件编译。
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+#[path = "linux_client.rs"]
+pub(crate) mod linux;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -68,7 +68,7 @@ pub fn kill_pids(pids: &[u32], force: bool) {
             }
             let _ = run_hidden(&mut cmd);
         }
-    } else if cfg!(target_os = "macos") {
+    } else if cfg!(any(target_os = "macos", target_os = "linux")) {
         let sig = if force { "-9" } else { "-TERM" };
         for pid in pids {
             let _ = Command::new("kill").args([sig, &pid.to_string()]).output();
@@ -137,7 +137,8 @@ pub struct LogoutResult {
 /// CLI detection never executes a shell shim, and never treats a GUI binary as a CLI.
 pub fn cli_candidates(name: &str, configured: &str) -> Vec<PathBuf> {
     if !configured.trim().is_empty() {
-        return PathBuf::from(configured.trim()).is_file().then(|| PathBuf::from(configured.trim())).into_iter().collect();
+        let path = PathBuf::from(configured.trim());
+        return cli_file(&path).then_some(path).into_iter().collect();
     }
     let mut dirs = Vec::new();
     if let Some(home) = crate::paths::home_dir() {
@@ -150,17 +151,34 @@ pub fn cli_candidates(name: &str, configured: &str) -> Vec<PathBuf> {
     for dir in dirs {
         for suffix in if cfg!(windows) { vec![".exe", ".cmd", ".bat"] } else { vec![""] } {
             let path = dir.join(format!("{name}{suffix}"));
-            if path.is_file() && !found.iter().any(|p|same_path(p,&path)) { found.push(path); }
+            if cli_file(&path) && !found.iter().any(|p|same_path(p,&path)) { found.push(path); }
         }
     }
     found
 }
 
+pub(crate) fn cli_file(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    return linux::executable(path);
+    #[cfg(not(target_os = "linux"))]
+    path.is_file()
+}
+
 pub fn independent_cli(name: &str, configured: &str, desktop: Option<&Path>) -> Option<PathBuf> {
     cli_candidates(name,configured).into_iter().find(|cli|desktop.is_none_or(|app| {
         if same_path(cli,app) { return false; }
-        let root=if app.is_dir() {Some(app)} else {app.parent()};
-        !configured.trim().is_empty() || !root.is_some_and(|root|path_starts_with_ci(cli,root))
+        #[cfg(target_os = "linux")]
+        {
+            // A distro may install an independent CLI and GUI side by side in /usr/bin.
+            let gui = app.canonicalize().unwrap_or_else(|_| app.to_owned());
+            let cli = cli.canonicalize().unwrap_or_else(|_| cli.to_owned());
+            return !gui.parent().is_some_and(|p| cli.starts_with(p.join("resources")));
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let root=if app.is_dir() {Some(app)} else {app.parent()};
+            !configured.trim().is_empty() || !root.is_some_and(|root|path_starts_with_ci(cli,root))
+        }
     }))
 }
 
@@ -168,6 +186,8 @@ pub fn validate_optional_path(path: &str, directory: bool) -> Result<(), String>
     let path = path.trim();
     if path.is_empty() { return Ok(()); }
     let p = Path::new(path);
+    #[cfg(target_os = "linux")]
+    if !directory && !linux::executable(p) { return Err("client_path_invalid".into()); }
     if !p.is_absolute() || (if directory { !p.is_dir() } else { !p.is_file() && !p.is_dir() }) {
         return Err("client_path_invalid".into());
     }
@@ -175,12 +195,22 @@ pub fn validate_optional_path(path: &str, directory: bool) -> Result<(), String>
 }
 
 pub fn valid_desktop_path(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    return linux::executable(path);
+    #[cfg(not(target_os = "linux"))]
     if cfg!(windows) {
         path.is_file() && path.extension().is_some_and(|s|s.eq_ignore_ascii_case("exe"))
     } else if cfg!(target_os="macos") {
         path.is_dir() && path.extension().is_some_and(|s|s.eq_ignore_ascii_case("app"))
             && path.join("Contents/Info.plist").is_file()
     } else { false }
+}
+
+pub(crate) fn desktop_for_cli(path: &Path, _name: &str, _cli: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    return linux::valid_gui(path, _name, _cli);
+    #[cfg(not(target_os = "linux"))]
+    valid_desktop_path(path)
 }
 
 pub fn endpoint(path: Option<PathBuf>, running: bool) -> serde_json::Value {

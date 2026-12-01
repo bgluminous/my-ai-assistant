@@ -84,12 +84,18 @@ impl Client {
         Ok(counts)
     }
     fn rows(&self, device: Option<&str>, since: Option<i64>) -> Vec<pricing::TokenRow> {
-        store::aggregate_rows(
-            self.store.records(&self.profile()).unwrap(),
-            device,
+        let profile = self.profile();
+        let selected = device.map(str::to_owned);
+        store::group_usage_rows(
+            self.store.records(&profile).unwrap(),
+            &self.store.tiers(&profile).unwrap(),
+            selected.as_slice(),
             &TimeRange::new(None, since, None),
         )
         .0
+        .into_values()
+        .flatten()
+        .collect()
     }
     fn key(&mut self, key: &str) {
         self.cfg.sealed_key = local_crypto::seal(key).unwrap();
@@ -178,6 +184,128 @@ impl Harness {
     }
 }
 
+async fn verify_tier_backfill(root: &Path, harness: &Harness, ca: &[u8]) {
+    let acct = harness.create("档位同步").await;
+    let key = acct["key"].as_str().unwrap();
+    let mut a = Client::new(root, "TierWriter", &harness.base, key, ca);
+    let mut b = Client::new(root, "TierReader", &harness.base, key, ca);
+    let model = "gpt-6.2-astra";
+    let log = log_text("tier-thread", None, "2026-11-30T11:00:00Z").replace("原始模型/Ω", model);
+    let log = log
+        .lines()
+        .map(|line| {
+            let mut event: Value = serde_json::from_str(line).unwrap();
+            if event["type"] == "turn_context" {
+                event["payload"]["turn_id"] = json!("turn-a");
+            }
+            event.to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    write_log(&a, "usage.jsonl", &log);
+    a.sync().await.unwrap();
+    b.sync().await.unwrap();
+    let ids = |c: &Client| {
+        c.store
+            .records(&c.profile())
+            .unwrap()
+            .into_iter()
+            .map(|(_, r)| r.record_id)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let original = ids(&a);
+    assert_eq!(original, ids(&b));
+    assert_eq!(b.rows(None, None)[0].model, model);
+    let mark = |tier: &str| {
+        let (meta, rest) = log.split_once('\n').unwrap();
+        let setting = json!({"type":"event_msg","payload":{"type":"thread_settings_applied",
+            "thread_id":"tier-thread","thread_settings":{"service_tier":tier,"model":model}}});
+        format!("{meta}\n{setting}\n{rest}")
+    };
+    harness
+        .control(json!({"action":"legacy-mode","enabled":true}))
+        .await;
+    write_log(&a, "usage.jsonl", &mark("priority"));
+    a.sync().await.unwrap();
+    assert_eq!(a.rows(None, None)[0].model, "gpt-6.2-astra-fast");
+    assert_eq!(a.store.pending_tiers(&a.profile(), TierStream::Legacy).unwrap().len(), 1);
+    harness
+        .control(json!({"action":"legacy-mode","enabled":false}))
+        .await;
+    harness.control(json!({"action":"drop-tier-response"})).await;
+    assert_eq!(a.sync().await.unwrap_err(), "sync_network");
+    assert_eq!(a.store.pending_tiers(&a.profile(), TierStream::Legacy).unwrap().len(), 1);
+    a.sync().await.unwrap();
+    std::fs::remove_file(Path::new(&a.cfg.source_home).join("sessions/usage.jsonl")).unwrap();
+    a.reopen();
+    a.sync().await.unwrap();
+    b.sync().await.unwrap();
+    assert_eq!(ids(&a), original);
+    assert_eq!(ids(&b), original);
+    assert_eq!(b.rows(None, None)[0].model, "gpt-6.2-astra-fast");
+    write_log(&b, "copy.jsonl", &mark("ultrafast"));
+    b.sync().await.unwrap();
+    a.sync().await.unwrap();
+    for client in [&a, &b] {
+        let rows = client.rows(None, None);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].model, model);
+        assert_eq!(rows[0].input + rows[0].output + rows[0].cache_read, 15.0);
+        assert_eq!(ids(client), original);
+    }
+    // Both clients already archived the default, and the writer's original log is gone.
+    // Adding a sample on the reader must correct both, even if the old server stream acknowledged Ultrafast.
+    let samples = Connection::open(Path::new(&b.cfg.source_home).join("logs_2.sqlite")).unwrap();
+    samples.execute_batch("CREATE TABLE logs(thread_id TEXT,target TEXT,feedback_log_body TEXT)").unwrap();
+    let sample = |tier: &str| {
+        let tag = format!("turn_id=turn-a tags_json={}", json!({ "service_tier": tier }));
+        samples.execute("INSERT INTO logs VALUES ('tier-thread','feedback_tags',?1)", [tag]).unwrap();
+    };
+    harness.control(json!({"action":"tier-samples","enabled":false})).await;
+    sample("ultrafast");
+    b.sync().await.unwrap();
+    assert_eq!(b.store.pending_tiers(&b.profile(), TierStream::Sampling).unwrap().len(), 1);
+    harness.control(json!({"action":"tier-samples","enabled":true})).await;
+    harness.control(json!({"action":"drop-sample-response"})).await;
+    assert_eq!(b.sync().await.unwrap_err(), "sync_network");
+    b.reopen();
+    b.sync().await.unwrap();
+    a.sync().await.unwrap();
+    let price = |client: &Client| {
+        let summary = pricing::aggregate_and_price_for(client.rows(None, None), &pricing::defaults(), None);
+        assert_eq!(summary.models.len(), 1);
+        let m = &summary.models[0];
+        assert_eq!(m.priced_as.as_deref(), Some("gpt-6.2-astra-ultrafast"));
+        assert_eq!((m.events, m.total_tokens), (1, 15.0));
+        m.equivalent_usd
+    };
+    assert_eq!(price(&a), price(&b));
+    sample("fast");
+    b.sync().await.unwrap();
+    a.sync().await.unwrap();
+    for client in [&a, &b] {
+        assert_eq!(client.rows(None, None)[0].model, model);
+        assert_eq!(ids(client), original);
+    }
+    let ultra = mark("ultrafast")
+        .replace("tier-thread", "ultra-thread")
+        .replace("turn-a", "turn-u");
+    write_log(&a, "ultra.jsonl", &ultra);
+    a.sync().await.unwrap();
+    b.sync().await.unwrap();
+    for client in [&a, &b] {
+        let rows = client.rows(None, None);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.model == "gpt-6.2-astra-ultrafast")
+                .count(),
+            1
+        );
+    }
+    println!("PASS: late sampling supersedes archived defaults on both clients; retries and genuine conflicts preserve usage");
+}
+
 struct DuringPage<'a> {
     reader: &'a HttpTransport,
     writer: &'a HttpTransport,
@@ -186,6 +314,18 @@ struct DuringPage<'a> {
     inserted: Cell<bool>,
 }
 impl Transport for DuringPage<'_> {
+    async fn push_tiers(
+        &self,
+        h: &Handshake,
+        stream: TierStream,
+        device: &str,
+        tiers: &[TierFact],
+    ) -> Result<TierBatch> {
+        self.reader.push_tiers(h, stream, device, tiers).await
+    }
+    async fn tier_changes(&self, h: &Handshake, stream: TierStream, cursor: Option<&str>) -> Result<TierPage> {
+        self.reader.tier_changes(h, stream, cursor).await
+    }
     async fn handshake(&self) -> Result<Handshake> {
         self.reader.handshake().await
     }
@@ -216,23 +356,31 @@ impl Transport for DuringPage<'_> {
     }
 }
 
+fn live_environment() -> (PathBuf, Vec<u8>, Harness) {
+    let root = PathBuf::from(std::env::var("MAA_TEST_ROOT").unwrap());
+    assert!(root.file_name().unwrap().to_string_lossy().starts_with("maa-server-integration-"));
+    let ca = std::fs::read(std::env::var("MAA_TEST_CA").unwrap()).unwrap();
+    let harness = Harness {
+        http: trusted_client(&ca),
+        base: std::env::var("MAA_TEST_SERVER_URL").unwrap(),
+        control_key: std::env::var("MAA_TEST_CONTROL_KEY").unwrap(),
+    };
+    (root, ca, harness)
+}
+
+#[test]
+#[ignore = "Run server-integration.mjs with --tiers-only and an isolated development database"]
+fn live_server_interoperability_service_tiers() {
+    let (root, ca, harness) = live_environment();
+    tauri::async_runtime::block_on(verify_tier_backfill(&root, &harness, &ca));
+}
+
 #[test]
 #[ignore = "Run scripts/codex-sync-tests/server-integration.mjs with an isolated development database"]
 fn live_server_interoperability() {
     tauri::async_runtime::block_on(async {
-        let base = std::env::var("MAA_TEST_SERVER_URL").unwrap();
-        let root = PathBuf::from(std::env::var("MAA_TEST_ROOT").unwrap());
-        assert!(root
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .starts_with("maa-server-integration-"));
-        let ca = std::fs::read(std::env::var("MAA_TEST_CA").unwrap()).unwrap();
-        let harness = Harness {
-            http: trusted_client(&ca),
-            base: base.clone(),
-            control_key: std::env::var("MAA_TEST_CONTROL_KEY").unwrap(),
-        };
+        let (root, ca, harness) = live_environment();
+        let base = harness.base.clone();
         let created = harness.create("MAA 双机联调").await;
         let filter_account = harness.create("MAA 过滤联调").await;
         let filter_key = filter_account["key"].as_str().unwrap();

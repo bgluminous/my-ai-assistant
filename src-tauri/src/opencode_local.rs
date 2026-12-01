@@ -52,11 +52,20 @@ pub(crate) fn desktop_executable() -> Result<Option<PathBuf>, String> {
     let cfg = config();
     if !cfg.desktop_exe_path.is_empty() {
         let path = PathBuf::from(cfg.desktop_exe_path);
-        if !crate::local_client::valid_desktop_path(&path) { return Err("opencode_desktop_exe_invalid".into()); }
+        if !crate::local_client::desktop_for_cli(&path, "opencode", &cfg.exe_path) { return Err("opencode_desktop_exe_invalid".into()); }
         return Ok(Some(path));
     }
-    Ok(desktop_candidates().into_iter().find(|p|crate::local_client::valid_desktop_path(p)))
+    Ok(desktop_candidates().into_iter().find(|p|crate::local_client::desktop_for_cli(p, "opencode", &cfg.exe_path)))
 }
+#[cfg(target_os = "linux")]
+fn desktop_candidates() -> Vec<PathBuf> {
+    crate::local_client::linux::candidates(
+        &["/opt/OpenCode/ai.opencode", "/opt/OpenCode/opencode-desktop", "/opt/opencode-desktop/opencode-desktop",
+          "/usr/lib/opencode-desktop/opencode-desktop", "/usr/bin/ai.opencode",
+          "/usr/bin/opencode-desktop"], "opencode-desktop", "OpenCode")
+}
+
+#[cfg(not(target_os = "linux"))]
 fn desktop_candidates() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if cfg!(windows) {
@@ -72,13 +81,29 @@ fn desktop_candidates() -> Vec<PathBuf> {
     candidates
 }
 pub(crate) fn bundled_cli(app: &std::path::Path) -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    let resolved = app.canonicalize().unwrap_or_else(|_| app.to_owned());
+    #[cfg(target_os = "linux")]
+    let app = resolved.as_path();
     let base = if app.extension().is_some_and(|s|s.eq_ignore_ascii_case("app")) {app.join("Contents/Resources")}
         else {app.parent()?.join("resources")};
-    ["opencode-cli.exe", "opencode-cli", "opencode.exe", "opencode"].iter().map(|name|base.join(name)).find(|p|p.is_file())
+    ["opencode-cli.exe", "opencode-cli", "opencode.exe", "opencode"].iter().map(|name|base.join(name)).find(|p|crate::local_client::cli_file(p))
 }
 fn detect() -> Option<PathBuf> {
-    standalone_cli().ok().flatten().or_else(||desktop_executable().ok().flatten().and_then(|app|bundled_cli(&app)))
+    standalone_cli().ok().flatten().or_else(||desktop_executable().ok().flatten().and_then(|app|desktop_engine(&app).ok()))
 }
+
+pub(crate) fn desktop_engine(app: &std::path::Path) -> Result<PathBuf, String> {
+    #[cfg(target_os = "linux")]
+    if crate::local_client::linux::is_appimage(app) {
+        return appimage_engine::resolve(app);
+    }
+    bundled_cli(app).ok_or_else(|| "opencode_desktop_cli_not_found".into())
+}
+
+#[cfg(target_os = "linux")]
+#[path = "opencode_appimage.rs"]
+pub(crate) mod appimage_engine;
 fn executable() -> Result<PathBuf, String> { detect().ok_or_else(||"opencode_exe_not_found".into()) }
 
 /// 有界命令执行。并行排空输出，避免凭据列表填满管道；输出/错误不进入日志或错误文案。
@@ -174,7 +199,7 @@ fn database() -> Result<PathBuf, String> {
         }
         return Ok(PathBuf::from(path.trim()));
     }
-    let root = paths::env_nonempty("XDG_DATA_HOME")
+    let root = paths::env_nonempty("XDG_DATA_HOME").filter(|p| p.is_absolute())
         .or_else(|| paths::home_dir().map(|p| p.join(".local/share")))
         .ok_or("home_dir_unavailable")?
         .join("opencode");
@@ -234,7 +259,7 @@ pub fn read_identities() -> Result<Vec<LocalIdentity>, String> {
         databases.push(PathBuf::from(cfg.db_path.trim()));
     }
     if let Some(app)=desktop_executable()? {
-        let cli=bundled_cli(&app).ok_or("opencode_desktop_cli_not_found")?;
+        let cli=desktop_engine(&app)?;
         let db=database_for(&cli,&cfg.desktop_db_path)?;
         if !databases.iter().any(|p|crate::local_client::same_path(p,&db)) {databases.push(db);}
     }
@@ -320,7 +345,7 @@ pub fn opencode_client_set(exe_path: String, db_path: Option<String>, desktop_ex
 fn set_client_config(exe_path: String, db_path: Option<String>, desktop_exe_path: Option<String>, desktop_db_path: Option<String>) -> Result<Value, String> {
     let exe_path = exe_path.trim().to_string();
     if !exe_path.is_empty()
-        && (!std::path::Path::new(&exe_path).is_file()
+        && (!crate::local_client::cli_file(std::path::Path::new(&exe_path))
             || cfg!(windows) && !exe_path.to_ascii_lowercase().ends_with(".exe"))
     {
         return Err("opencode_exe_invalid".into());
@@ -333,7 +358,7 @@ fn set_client_config(exe_path: String, db_path: Option<String>, desktop_exe_path
         return Err("opencode_database_unavailable".into());
     }
     if let Some(path) = &desktop_exe_path {
-        if !path.trim().is_empty() && !crate::local_client::valid_desktop_path(std::path::Path::new(path.trim())) {
+        if !path.trim().is_empty() && !crate::local_client::desktop_for_cli(std::path::Path::new(path.trim()), "opencode", &exe_path) {
             return Err("opencode_desktop_exe_invalid".into());
         }
     }
@@ -369,6 +394,9 @@ pub(crate) fn database_for(exe: &std::path::Path, configured: &str) -> Result<Pa
 }
 pub(crate) fn desktop_running(app: &std::path::Path) -> bool { !desktop_pids(app).is_empty() }
 fn desktop_pids(app: &std::path::Path) -> Vec<u32> {
+    #[cfg(target_os = "linux")]
+    return crate::local_client::linux::desktop_pids(app, &["ai.opencode", "opencode-desktop", "OpenCode", "opencode"]);
+    #[cfg(not(target_os = "linux"))]
     crate::process::list_processes().into_iter().filter(|p|p.exe.as_ref().is_some_and(|exe|
         if app.is_dir(){crate::local_client::path_starts_with_ci(exe,app) && exe.to_string_lossy().to_ascii_lowercase().contains("/contents/macos/")}else{crate::local_client::same_path(exe,app)})).map(|p|p.pid).collect()
 }
@@ -379,6 +407,9 @@ pub(crate) fn close_desktop(app: &std::path::Path) -> bool {
 
 pub(crate) fn launch_desktop(app: &std::path::Path) -> bool {
     #[cfg(test)] if let Some(result)=tests::launch_fixture() { return result; }
+    #[cfg(target_os = "linux")]
+    let launched = crate::local_client::linux::launch(app, None);
+    #[cfg(not(target_os = "linux"))]
     let launched=if cfg!(windows){crate::local_client::launch_detached_windows(app)}
         else if cfg!(target_os="macos"){Command::new("open").arg(app).spawn().is_ok()}else{false};
     launched && crate::local_client::wait_exit(||!desktop_running(app),Duration::from_secs(15))
@@ -392,7 +423,11 @@ pub(crate) fn linked_status() -> Result<Value,String> {
         if let Some(error)=error {result[endpoint]["switchable"]=json!(false);result[endpoint]["error"]=json!(error);}
     }
     if let Some(app)=desktop {
-        if bundled_cli(&app).is_none(){result["desktop"]["switchable"]=json!(false);result["desktop"]["error"]=json!("opencode_desktop_cli_not_found");}
+        #[cfg(target_os = "linux")]
+        let image = crate::local_client::linux::is_appimage(&app);
+        #[cfg(not(target_os = "linux"))]
+        let image = false;
+        if !image && bundled_cli(&app).is_none(){result["desktop"]["switchable"]=json!(false);result["desktop"]["error"]=json!("opencode_desktop_cli_not_found");}
     }
     Ok(result)
 }

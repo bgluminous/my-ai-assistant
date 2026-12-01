@@ -1,11 +1,11 @@
-# 构建 Windows x64 与 macOS（Apple Silicon）的发布包并发布 GitHub Release。
+# 构建 Windows x64、macOS Apple Silicon 与 Linux x86_64 的发布包。
 #
 # 触发方式：
 #   - 推送 Release-<版本> 分支（如 Release-1.2.3）：校验分支名与版本号一致后创建 draft Release
-#     v<版本>，两个平台各自构建并上传产物，全部成功后自动发布；发布时 GitHub 在该分支的提交上
+#     v<版本>，各平台分别构建并上传产物，全部成功后自动发布；发布时 GitHub 在该分支的提交上
 #     创建 v<版本> 标签。任一平台失败则保持 draft，重跑复用同一个 draft。
 #     同一版本已发布过则直接失败；草稿中同名附件也只复用相同内容。
-#     正式公开后分别登记 Windows / macOS 的 GitHub 版本索引，失败可单独重跑登记 job。
+#     正式公开后分别登记各平台的 GitHub 版本索引，失败可单独重跑登记 job。
 #   - 手动触发（workflow_dispatch）：只构建，产物作为 workflow artifact 保留 7 天，
 #     不创建 Release，用于试跑。
 #   - 推送 master 或其它分支不触发。
@@ -14,9 +14,6 @@
 # 日志由 agent 在发布前结合提交与代码差异编写；CI 只校验和读取，索引使用同一份正文。
 # 发布后仍可在 GitHub 的 Release 页面手动编辑下载指引。
 #
-# 不覆盖 Intel Mac 与 Linux。prepare / publish 两个协调 job 跑在 ubuntu 上只是因为最便宜，
-# 不产出 Linux 包。
-
 name: Release
 
 on:
@@ -121,6 +118,10 @@ jobs:
             - \`${APP_NAME}.exe\`：便携版，需要系统已安装 WebView2
           - macOS（Apple Silicon）
             - \`${APP_NAME}_${VERSION}_aarch64.dmg\`
+          - Linux x86_64
+            - \`${APP_NAME}_${VERSION}_amd64.AppImage\`：赋予执行权限后可直接运行
+            - \`${APP_NAME}_${VERSION}_amd64.deb\`：适用于 Ubuntu / Debian
+            - \`${APP_NAME}-${VERSION}-1.x86_64.rpm\`：适用于 Fedora
 
           已安装含更新模块的版本，可在「关于」页检查更新；更旧版本需先手动安装一次。
           \`.sig\`、\`.app.tar.gz\` 与 \`updater-*.json\` 是应用内更新资源，无需手动解压。
@@ -190,6 +191,9 @@ jobs:
           - name: macos-arm64
             os: macos-latest
             rust_target: aarch64-apple-darwin
+          - name: linux-x64
+            os: ubuntu-22.04
+            rust_target: x86_64-unknown-linux-gnu
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     defaults:
@@ -216,6 +220,18 @@ jobs:
 
       - name: Install npm dependencies
         run: npm ci
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+            libdbus-1-dev libssl-dev libxdo-dev patchelf file rpm xdg-utils libfuse2 \
+            xvfb xauth xdotool wmctrl openbox dbus-x11 python3-gi python3-dbus
+
+      - name: Test Linux clients and update formats
+        if: runner.os == 'Linux'
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib linux_
 
       - uses: actions/download-artifact@v8
         if: needs.prepare.outputs.publish == 'true'
@@ -254,6 +270,21 @@ jobs:
           cp src-tauri/target/${{ matrix.rust_target }}/release/bundle/macos/*.app.tar.gz dist/
           cp src-tauri/target/${{ matrix.rust_target }}/release/bundle/macos/*.app.tar.gz.sig dist/
 
+      - name: Build and collect Linux release
+        if: runner.os == 'Linux'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          npm run build -- --target ${{ matrix.rust_target }} --config src-tauri/tauri.updater.conf.json
+          bundle="src-tauri/target/${{ matrix.rust_target }}/release/bundle"
+          mkdir -p dist
+          for package in "appimage/${APP_NAME}_${VERSION}_amd64.AppImage" \
+                         "deb/${APP_NAME}_${VERSION}_amd64.deb" \
+                         "rpm/${APP_NAME}-${VERSION}-1.x86_64.rpm"; do
+            cp "$bundle/$package" "$bundle/$package.sig" dist/
+          done
+
       - name: Verify signatures and write updater manifest
         env:
           RELEASE_PLATFORM: ${{ matrix.name }}
@@ -267,6 +298,25 @@ jobs:
 
       - name: List artifacts
         run: ls -l dist
+
+      - name: Smoke test Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          deb="${APP_NAME}_${VERSION}_amd64.deb"
+          rpm="${APP_NAME}-${VERSION}-1.x86_64.rpm"
+          test "$(dpkg-deb -f "dist/$deb" Architecture)" = amd64
+          test "$(dpkg-deb -f "dist/$deb" Version)" = "$VERSION"
+          test "$(rpm -qp --qf '%{ARCH}:%{VERSION}' "dist/$rpm")" = "x86_64:$VERSION"
+          sudo apt-get install -y "$PWD/dist/$deb"
+          for binary in "/usr/bin/$APP_NAME" "$PWD/dist/${APP_NAME}_${VERSION}_amd64.AppImage"; do
+            dbus-run-session -- xvfb-run -a sh ci/smoke-linux-window.sh "$binary"
+          done
+          dbus-run-session -- xvfb-run -a sh ci/smoke-linux-window.sh "/usr/bin/$APP_NAME" tray
+          docker run --rm -v "$PWD/dist:/packages:ro" debian:12 sh -ec \
+            'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y "/packages/$1"; dpkg-query -W "$2"' \
+            sh "$deb" "$APP_NAME"
+          docker run --rm -v "$PWD/dist:/packages:ro" fedora:44 sh -ec \
+            'dnf -y install "/packages/$1"; rpm -q "$2"' sh "$rpm" "$APP_NAME"
 
       - name: Upload artifacts to release
         if: needs.prepare.outputs.publish == 'true'
@@ -345,7 +395,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: [windows-x64, macos-arm64]
+        platform: [windows-x64, macos-arm64, linux-x64]
     steps:
       - uses: actions/checkout@v7
         with:

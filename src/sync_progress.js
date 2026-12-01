@@ -41,6 +41,7 @@ export function refreshSyncStatus() {
 const phases = {
   waiting: "syncProgress.gptWaitingToSync", scanning: "syncProgress.gptScanningLocalFiles", storing: "syncProgress.gptPreparingData",
   connecting: "syncProgress.gptConnectingToServer", uploading: "syncProgress.gptUploading", downloading: "syncProgress.gptDownloading",
+  serviceTiers: "syncProgress.gptSyncingServiceTiers",
   recovering: "syncProgress.gptResyncing", completed: "syncProgress.gptSyncComplete", failed: "syncProgress.gptSyncFailed",
 };
 const number = (value) => Number(value || 0).toLocaleString(locale());

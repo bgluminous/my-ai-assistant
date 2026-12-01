@@ -11,13 +11,14 @@ import { invoke, emit, listen } from "./shared.js";
 // Claude 键：cscan:${rangeKey}:${home}，rangeKey 同 Codex（本地 Claude Code 会话扫描）。
 
 export const USAGE_CACHE_PREFIX = "usage-cache:v8:";
+export const CODEX_SCAN_CACHE_PREFIX = "scan4:";
 export const USAGE_CACHE_EVENT = "usage-cache-changed";
 
-// 旧版缓存一次性清理：v8 按 Cursor API 额度与按量付费口径过滤，旧统计不能再复用。
+// 老版 Cursor 额度统计和旧版 Codex 模型分组合计都需要重新计算。
 try {
   for (let i = localStorage.length - 1; i >= 0; i -= 1) {
     const k = localStorage.key(i);
-    if (k && /^usage-cache:v[234567]:/.test(k)) {
+    if (k && (/^usage-cache:v[234567]:/.test(k) || /^usage-cache:v8:scan[23]:/.test(k))) {
       localStorage.removeItem(k);
     }
   }
@@ -519,7 +520,7 @@ let codexConfigRevision = 0;
 let codexArchiveOnly = false;
 let codexSynchronization = null;
 export const CODEX_USAGE_CHANGED_EVENT = "codex-usage-view-changed";
-const codexScan = makeScanSource({ prefix: "scan2:", command: "codex_scan_sessions", codex: true });
+const codexScan = makeScanSource({ prefix: CODEX_SCAN_CACHE_PREFIX, command: "codex_scan_sessions", codex: true });
 const claudeScan = makeScanSource({ prefix: "cscan:", command: "claude_scan_sessions" });
 const SCAN_SOURCES = [codexScan, claudeScan];
 
@@ -534,11 +535,11 @@ function invalidateCodex(reason) {
   if (dataChanged) {
     for (const [key, entry] of codexScan.mem) codexScan.mem.set(key, { ...entry, stale: true });
   } else codexScan.mem.clear();
-  for (const key of [...inflight.keys()]) if (key.startsWith("scan2:")) inflight.delete(key);
+  for (const key of [...inflight.keys()]) if (key.startsWith(codexScan.prefix)) inflight.delete(key);
   try {
     for (let i = localStorage.length - 1; i >= 0; i -= 1) {
       const key = localStorage.key(i);
-      if (!key || (!key.startsWith(`${USAGE_CACHE_PREFIX}scan:`) && !key.startsWith(`${USAGE_CACHE_PREFIX}scan2:`))) continue;
+      if (!key || (!key.startsWith(`${USAGE_CACHE_PREFIX}scan:`) && !key.startsWith(`${USAGE_CACHE_PREFIX}${codexScan.prefix}`))) continue;
       if (dataChanged) {
         const entry = cacheLoad(key.slice(USAGE_CACHE_PREFIX.length));
         if (entry) localStorage.setItem(key, JSON.stringify({ ...entry, stale: true }));

@@ -319,6 +319,14 @@ fn windows_latest_app_dir(base: &Path) -> Option<PathBuf> {
 }
 
 /// 常见安装位置候选（按优先级，不检查存在性）。
+#[cfg(target_os = "linux")]
+fn detect_candidates() -> Vec<PathBuf> {
+    crate::local_client::linux::candidates(
+        &["/opt/Claude/claude-desktop", "/opt/Claude/Claude", "/opt/Claude/claude", "/opt/claude-desktop/claude-desktop",
+          "/usr/lib/claude-desktop/claude-desktop", "/usr/bin/claude-desktop"], "claude-desktop", "Claude")
+}
+
+#[cfg(not(target_os = "linux"))]
 fn detect_candidates() -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     if cfg!(target_os = "windows") {
@@ -345,15 +353,16 @@ fn detect_candidates() -> Vec<PathBuf> {
 }
 
 pub(crate) fn resolve_exe_path() -> Result<PathBuf, String> {
-    let configured = current().exe_path.trim().to_string();
+    let cfg = current();
+    let configured = cfg.exe_path.trim();
     if !configured.is_empty() {
-        let p = PathBuf::from(&configured);
-        if crate::local_client::valid_desktop_path(&p) { return Ok(p); }
+        let p = PathBuf::from(configured);
+        if crate::local_client::desktop_for_cli(&p, "claude", &cfg.cli_exe_path) { return Ok(p); }
         return Err("claude_exe_invalid".into());
     }
     detect_candidates()
         .into_iter()
-        .find(|p| crate::local_client::valid_desktop_path(p))
+        .find(|p| crate::local_client::desktop_for_cli(p, "claude", &cfg.cli_exe_path))
         .ok_or_else(|| "claude_exe_not_found".to_string())
 }
 
@@ -394,6 +403,10 @@ fn matches_desktop(p: &process::ProcessInfo) -> bool {
 }
 
 fn desktop_pids() -> Vec<u32> {
+    #[cfg(target_os = "linux")]
+    return resolve_exe_path().map(|exe| crate::local_client::linux::desktop_pids(
+        &exe, &["claude", "Claude", "claude-desktop"])).unwrap_or_default();
+    #[cfg(not(target_os = "linux"))]
     process::list_processes()
         .into_iter()
         .filter(matches_desktop)
@@ -409,7 +422,7 @@ pub(crate) fn is_desktop_running() -> bool {
 pub(crate) fn close_desktop() -> bool {
     let roots=desktop_pids();
     crate::local_client::close_family(&roots,|| {
-        if cfg!(windows) { kill_pids(&roots,false); }
+        if cfg!(any(windows, target_os = "linux")) { kill_pids(&roots,false); }
         else if cfg!(target_os="macos") {
             let _=Command::new("osascript").args(["-e",&format!("tell application id \"{CLAUDE_BUNDLE_ID}\" to quit")]).output();
         }
@@ -423,6 +436,9 @@ fn launch_desktop_unchecked() -> bool {
     let Ok(exe) = resolve_exe_path() else {
         return false;
     };
+    #[cfg(target_os = "linux")]
+    return crate::claude_desktop::launch_selected(&exe);
+    #[cfg(not(target_os = "linux"))]
     if cfg!(target_os = "windows") {
         for package in store_packages() {
             if package["InstallLocation"].as_str().is_some_and(|p|path_starts_with_ci(&exe, Path::new(p))) {
@@ -472,15 +488,15 @@ pub fn claude_client_get() -> Result<ClaudeClientView, String> {
 pub fn claude_client_set(exe_path: String, cli_exe_path: Option<String>, desktop_data_path: Option<String>) -> Result<ClaudeClientView, String> {
     let _operation = crate::operations::begin()?;
     let exe_path = exe_path.trim().to_string();
-    if !exe_path.is_empty() && !crate::local_client::valid_desktop_path(Path::new(&exe_path)) {
-        return Err("claude_exe_invalid".into());
-    }
     let _lease = crate::linked_clients::lease("claude")?;
     crate::claude_desktop::ensure_idle()?;
     let mut cfg = current(); cfg.exe_path = exe_path;
     if let Some(path) = cli_exe_path {
         crate::local_client::validate_optional_path(&path, false)?;
         cfg.cli_exe_path = path.trim().into();
+    }
+    if !cfg.exe_path.is_empty() && !crate::local_client::desktop_for_cli(Path::new(&cfg.exe_path), "claude", &cfg.cli_exe_path) {
+        return Err("claude_exe_invalid".into());
     }
     if let Some(path) = desktop_data_path {
         crate::local_client::validate_optional_path(&path, true)?;
@@ -529,7 +545,7 @@ pub fn claude_client_launch() -> Result<LaunchResult, String> {
 /// CLI 写入不要求 Desktop 关闭；选中 Desktop 时由统一切换入口管理其生命周期。
 pub(crate) async fn switch_credentials(app: AppHandle, id: String) -> Result<SwitchResult, String> {
     let _operation = crate::operations::begin()?;
-    if !cfg!(target_os = "windows") && !cfg!(target_os = "macos") {
+    if !cfg!(any(windows, target_os = "macos", target_os = "linux")) {
         return Err("unsupported_platform".into());
     }
 
@@ -606,7 +622,7 @@ pub(crate) async fn switch_credentials(app: AppHandle, id: String) -> Result<Swi
 #[tauri::command]
 pub async fn claude_logout_local() -> Result<LogoutResult, String> {
     let _operation = crate::operations::begin()?;
-    if !cfg!(target_os = "windows") && !cfg!(target_os = "macos") {
+    if !cfg!(any(windows, target_os = "macos", target_os = "linux")) {
         return Err("unsupported_platform".into());
     }
     // 与刷新 / 切换共用同一队列，避免与正在进行的切号写入交错

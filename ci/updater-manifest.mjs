@@ -12,6 +12,11 @@ export function artifacts(platform, version) {
     "windows-x86_64-msi": `my-ai-assistant_${version}_x64_en-US.msi`,
   };
   if (platform === "macos-arm64") return { "darwin-aarch64": "my-ai-assistant.app.tar.gz" };
+  if (platform === "linux-x64") return {
+    "linux-x86_64-appimage": `my-ai-assistant_${version}_amd64.AppImage`,
+    "linux-x86_64-deb": `my-ai-assistant_${version}_amd64.deb`,
+    "linux-x86_64-rpm": `my-ai-assistant-${version}-1.x86_64.rpm`,
+  };
   throw Error("E_PLATFORM");
 }
 function base64(value) {
@@ -49,6 +54,18 @@ export function validateManifest(manifest, platform, version) {
     base64(item.signature);
   }
 }
+
+export function verifyPackageFormat(target, bytes) {
+  if (!target.startsWith("linux-")) return;
+  const valid =
+    target === "linux-x86_64-deb" ? bytes.subarray(0, 21).equals(Buffer.from("!<arch>\ndebian-binary")) :
+    target === "linux-x86_64-rpm" ? bytes.subarray(0, 4).equals(Buffer.from([0xed, 0xab, 0xee, 0xdb])) :
+    target === "linux-x86_64-appimage" && bytes.length >= 20
+      && bytes.subarray(0, 6).equals(Buffer.from([0x7f, 0x45, 0x4c, 0x46, 2, 1]))
+      && bytes.subarray(8, 11).equals(Buffer.from([0x41, 0x49, 2]))
+      && bytes.readUInt16LE(18) === 62;
+  if (!valid) throw Error("E_PACKAGE_FORMAT");
+}
 export async function buildManifest(platform, dir, registration, configPath = "src-tauri/tauri.conf.json") {
   const config = JSON.parse(await readFile(configPath, "utf8"));
   const version = config.version;
@@ -64,6 +81,7 @@ export async function buildManifest(platform, dir, registration, configPath = "s
     if (!payload.length) throw Error("E_ASSET_EMPTY");
     const signature = (await readFile(`${asset}.sig`, "utf8")).trim();
     verifySignature(payload, signature, config.plugins.updater.pubkey);
+    verifyPackageFormat(target, payload);
     manifest.platforms[target] = { signature, url: `${releases}/download/v${version}/${name}` };
   }
   validateManifest(manifest, platform, version);

@@ -13,6 +13,7 @@ const updateErrors = {
   "manifest_url": "update.error.invalidJson",
   "manifest_invalid": "update.error.invalidJson",
   "signature": "update.error.signature",
+  "package_format": "update.error.packageFormat",
   "download": "update.error.download",
   "install": "update.error.install",
   "update_busy": "update.error.updateBusy",

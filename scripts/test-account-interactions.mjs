@@ -14,6 +14,25 @@ const accountSource = await readFile(new URL("../src/accounts.js", import.meta.u
   + "\nexport { accountRow, rowErrors, openModal, onSave, applyView, switchModal, closeModal };";
 const html = await readFile(new URL("../src/index.html", import.meta.url), "utf8");
 const tick = () => new Promise(resolve => setImmediate(resolve));
+
+test("Linux Cursor profiles commit only after confirmation and recover unfinished switches", async () => {
+  for (const scenario of ["confirm", "cancel", "recover"]) {
+    const f = await fixture(linkedSource, { invoke: async (cmd, args) => {
+      assert.equal(cmd, "cursor_profile_switch");
+      return args.action === "start" ? { state: "pending", id: "login-step" } : { state: "complete" };
+    } });
+    const answers = scenario === "cancel" ? [true, false] : [true, true];
+    const results = [];
+    const modal = { toConfirm: async () => answers.shift(), close() {},
+      finish(ok) { results.push(ok); } };
+    await f.api.switchCursorProfile(modal, "account", { running: true,
+      profile: scenario === "recover" ? { state: "pending", operationId: "prior-step", recoveryRequired: true } : {} });
+    const expected = scenario === "recover" ? [["cancel", "prior-step"]] :
+      [["start", "account"], [scenario === "confirm" ? "finish" : "cancel", "login-step"]];
+    assert.deepEqual(f.calls.map(({ args }) => [args.action, args.id]), expected);
+    assert.deepEqual(results, scenario === "cancel" ? [] : [true]);
+  }
+});
 const deferred = () => {
   let resolve, reject;
   const promise = new Promise((yes, no) => { resolve = yes; reject = no; });

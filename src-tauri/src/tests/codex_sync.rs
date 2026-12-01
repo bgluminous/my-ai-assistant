@@ -200,7 +200,8 @@ fn selected_devices_partition_copied_usage_and_costs() {
     let hourly = pricing::hourly_dates_for(Some(time), Some(time));
     let check = |ids: &[&str], expected: &[(Option<&str>, u64)], sessions| {
         let selected = ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
-        let (groups, count) = store::group_usage_rows(records.clone(), &selected, &range);
+        let (groups, count) =
+            store::group_usage_rows(records.clone(), &Default::default(), &selected, &range);
         assert_eq!(count, sessions);
         let (total, parts) = price_device_groups(groups, &prices, hourly.as_deref());
         assert_eq!(parts.len(), expected.len());

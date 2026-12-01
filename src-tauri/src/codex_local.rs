@@ -1,8 +1,5 @@
-//! 本地 ChatGPT（Codex Desktop/CLI）集成：读写登录文件 auth.json，实现免登录切换本机账号、
-//! 导入本机登录，以及账户续期后向本机回同步新凭据。同时支持 Windows 与 macOS。
-//!
-//! 切号流程与 Cursor 对齐：先关闭正在运行的客户端，再写 auth.json，再拉起客户端。
-//! 跨平台策略：路径/进程判断用 `cfg!(...)` 运行时分支，便于在 Windows 上也能检查 macOS 分支。
+//! 本机 ChatGPT / Codex 客户端的安装探测、运行管理及登录切换。
+//! 凭据由 codex_auth_store 按客户端配置读写，桌面端重启由 linked_clients 协调。
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -226,6 +223,14 @@ fn macos_bundle_id(app: &Path) -> Option<String> {
 }
 
 /// 常见安装位置候选（按优先级，不检查存在性；macOS 的 ChatGPT.app 仅在 bundle id 匹配时加入）。
+#[cfg(target_os = "linux")]
+fn detect_candidates() -> Vec<PathBuf> {
+    crate::local_client::linux::candidates(
+        &["/opt/ChatGPT/chatgpt", "/opt/ChatGPT/ChatGPT", "/opt/chatgpt/chatgpt", "/usr/lib/chatgpt/chatgpt",
+          "/usr/bin/chatgpt", "/usr/bin/chatgpt-desktop"], "chatgpt", "ChatGPT")
+}
+
+#[cfg(not(target_os = "linux"))]
 fn detect_candidates() -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     if cfg!(target_os = "windows") {
@@ -264,15 +269,16 @@ fn detect_candidates() -> Vec<PathBuf> {
 }
 
 pub(crate) fn resolve_exe_path() -> Result<PathBuf, String> {
-    let configured = current().exe_path.trim().to_string();
+    let cfg = current();
+    let configured = cfg.exe_path.trim();
     if !configured.is_empty() {
-        let p = PathBuf::from(&configured);
-        if crate::local_client::valid_desktop_path(&p) { return Ok(p); }
+        let p = PathBuf::from(configured);
+        if crate::local_client::desktop_for_cli(&p, "codex", &cfg.cli_exe_path) { return Ok(p); }
         return Err("codex_exe_invalid".into());
     }
     detect_candidates()
         .into_iter()
-        .find(|p| crate::local_client::valid_desktop_path(p))
+        .find(|p| crate::local_client::desktop_for_cli(p, "codex", &cfg.cli_exe_path))
         .ok_or_else(|| "codex_exe_not_found".to_string())
 }
 
@@ -337,6 +343,10 @@ impl DesktopMatcher {
     }
 
     fn pids(&self) -> Vec<u32> {
+        #[cfg(target_os = "linux")]
+        return resolve_exe_path().map(|exe| crate::local_client::linux::desktop_pids(
+            &exe, &["ChatGPT", "chatgpt", "chatgpt-desktop", "codex-desktop"])).unwrap_or_default();
+        #[cfg(not(target_os = "linux"))]
         process::list_processes()
             .into_iter()
             .filter(|p| self.matches(p))
@@ -396,7 +406,7 @@ fn is_windowsapps_path(path: &Path) -> bool {
 pub(crate) fn close_desktop() -> bool {
     let roots=DesktopMatcher::new().pids();
     crate::local_client::close_family(&roots,|| {
-        if cfg!(windows) { kill_pids(&roots,false); }
+        if cfg!(any(windows, target_os = "linux")) { kill_pids(&roots,false); }
         else if cfg!(target_os="macos") {
             let _=Command::new("osascript").args(["-e",&format!("tell application id \"{CODEX_BUNDLE_ID}\" to quit")]).output();
         }
@@ -411,6 +421,9 @@ fn launch_store_app(app_id: &str) -> bool {
 }
 
 fn launch_path(exe: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    return crate::local_client::linux::launch(exe, None);
+    #[cfg(not(target_os = "linux"))]
     if cfg!(target_os = "windows") {
         if is_windowsapps_path(exe) {
             if let Some(id) = windows_store_app_id() {
@@ -445,7 +458,7 @@ fn launch_desktop_unchecked() -> bool {
     let configured = current().exe_path.trim().to_string();
     if !configured.is_empty() {
         let p = PathBuf::from(&configured);
-        if !crate::local_client::valid_desktop_path(&p) { return false; }
+        if !crate::local_client::desktop_for_cli(&p, "codex", &current().cli_exe_path) { return false; }
         if !(cfg!(target_os = "windows") && is_windowsapps_path(&p)) {
             return launch_path(&p);
         }
@@ -496,15 +509,15 @@ pub fn codex_client_get() -> Result<CodexClientView, String> {
 pub fn codex_client_set(exe_path: String, cli_exe_path: Option<String>) -> Result<CodexClientView, String> {
     let _operation = crate::operations::begin()?;
     let exe_path = exe_path.trim().to_string();
-    if !exe_path.is_empty() && !crate::local_client::valid_desktop_path(Path::new(&exe_path)) {
-        return Err("codex_exe_invalid".into());
-    }
     let _lease = crate::linked_clients::lease("codex")?;
     let mut cfg = current();
     cfg.exe_path = exe_path;
     if let Some(path) = cli_exe_path {
         crate::local_client::validate_optional_path(&path, false)?;
         cfg.cli_exe_path = path.trim().into();
+    }
+    if !cfg.exe_path.is_empty() && !crate::local_client::desktop_for_cli(Path::new(&cfg.exe_path), "codex", &cfg.cli_exe_path) {
+        return Err("codex_exe_invalid".into());
     }
     settings::mutate(|s| {
         s.codex_client = cfg.clone();
@@ -548,7 +561,7 @@ pub fn codex_client_launch() -> Result<LaunchResult, String> {
 /// 写文件要求客户端已关闭（关闭由 codex_client_close 单独负责），与 Cursor 切号一致。
 pub(crate) async fn switch_credentials(app: AppHandle, id: String, require_desktop_closed: bool) -> Result<SwitchResult, String> {
     let _operation = crate::operations::begin()?;
-    if !cfg!(target_os = "windows") && !cfg!(target_os = "macos") {
+    if !cfg!(any(windows, target_os = "macos", target_os = "linux")) {
         return Err("unsupported_platform".into());
     }
 
@@ -814,7 +827,7 @@ pub(crate) fn logged_out_auth_value(existing: &Value) -> Option<Value> {
 #[tauri::command]
 pub async fn codex_logout_local() -> Result<LogoutResult, String> {
     let _operation = crate::operations::begin()?;
-    if !cfg!(target_os = "windows") && !cfg!(target_os = "macos") {
+    if !cfg!(any(windows, target_os = "macos", target_os = "linux")) {
         return Err("unsupported_platform".into());
     }
     // 与刷新 / 切换 / 后台同步共用同一队列，避免刚删掉文件又被回同步写回
@@ -850,7 +863,7 @@ pub async fn codex_logout_local() -> Result<LogoutResult, String> {
 ///（缺 id_token / access_token / refresh_token）时报 codex_auth_incomplete。
 pub(crate) async fn force_credentials(id: String, require_desktop_closed: bool) -> Result<SwitchResult, String> {
     let _operation = crate::operations::begin()?;
-    if !cfg!(target_os = "windows") && !cfg!(target_os = "macos") {
+    if !cfg!(any(windows, target_os = "macos", target_os = "linux")) {
         return Err("unsupported_platform".into());
     }
     let acc = accounts::account_snapshot(&id)?;

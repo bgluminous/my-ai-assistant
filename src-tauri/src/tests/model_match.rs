@@ -69,7 +69,7 @@ fn plain_models_still_resolve() {
 }
 
 #[test]
-fn gpt_6_2_models_keep_versions_and_fast_tiers() {
+fn gpt_models_keep_versions_and_speed_tiers() {
     let t = table();
     for (raw, expected) in [
         ("gpt-6.2-astra", "gpt-6.2-astra"),
@@ -81,6 +81,11 @@ fn gpt_6_2_models_keep_versions_and_fast_tiers() {
         ("cursor-gpt-6_2-astra-thinking-xhigh-fast", "gpt-6.2-astra-fast"),
         ("gpt-6.2-sol-fast", "gpt-6.2-sol-fast"),
         ("gpt-6-2-sol-high-fast", "gpt-6.2-sol-fast"),
+        ("gpt-6-ultrafast", "gpt-6-ultrafast"),
+        ("gpt-6-astra-xhigh-ultrafast", "gpt-6-astra-ultrafast"),
+        ("gpt-6.1-sol-ultrafast-high", "gpt-6.1-sol-ultrafast"),
+        ("cursor-GPT-6_2-astra-thinking-xhigh-UltraFast", "gpt-6.2-astra-ultrafast"),
+        ("gpt-6-2-sol-ultrafast", "gpt-6.2-sol-ultrafast"),
     ] {
         assert_eq!(resolve(&t, raw).unwrap().0, expected, "{raw}");
         assert_eq!(display_key(&t, raw), expected, "{raw}");
@@ -88,8 +93,20 @@ fn gpt_6_2_models_keep_versions_and_fast_tiers() {
     }
     // 日期快照仍按对应 6.2 型号计价，未知的小版本不能回退到裸 gpt-6。
     assert_eq!(resolve(&t, "gpt-6.2-astra-2026-11-17").unwrap().0, "gpt-6.2-astra");
-    for raw in ["gpt-6.2", "gpt-6-2", "gpt-6.2-terra", "gpt-6.3-astra-high"] {
+    for raw in [
+        "gpt-6.2-astra-2026-11-18-ultrafast",
+        "gpt-6.2-astra-high-ultrafast-2026-11-18",
+    ] {
+        assert_eq!(resolve(&t, raw).unwrap().0, "gpt-6.2-astra-ultrafast");
+        assert_eq!(resolve(&t, &display_key(&t, raw)).unwrap().0, "gpt-6.2-astra-ultrafast");
+    }
+    for raw in [
+        "gpt-6.2", "gpt-6-2", "gpt-6.2-terra", "gpt-6.3-astra-high",
+        "gpt-6.3-astra-ultrafast", "gpt-6.1-terra-xhigh-ultrafast",
+        "gpt-6.1-terra-ultrafast-2026-11-18",
+    ] {
         assert!(resolve(&t, raw).is_none(), "{raw} 不应套用其它型号价格");
+        assert!(resolve(&t, &display_key(&t, raw)).is_none(), "{raw}");
     }
 }
 

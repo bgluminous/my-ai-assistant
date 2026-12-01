@@ -1,7 +1,7 @@
 import { bindText, errorCode, locale, translate } from "./i18n.js";
 import { loadAccountList, trackAccountOrder, orderHandle, initRowOrder } from "./account_order.js";
 import { refreshByProvider } from "./account_refresh.js";
-import { switchLocalClients, startSwitchResultCountdown } from "./linked_client_ui.js";
+import { switchLocalClients, switchCursorProfile, startSwitchResultCountdown } from "./linked_client_ui.js";
 import { switchOpenCode } from "./opencode_ui.js";
 import { el, invoke, listen, resetError, fmtInt, fmtTokens, fmtUsd, compactTokens, fmtShare, colorFor, chartAnimMs, setChartHoverHit, bindChartHoverLeave, pieSliceLabelsPlugin, setupDesktopGuards, kindLabel } from "./shared.js";
 import { accountPlanInfo, relativeFromUnixSeconds, relativeFromMs, accountDateInfo, quotaResetInfo, quotaWindowLabel, remainInfo, onDemandBrief, creditsBrief, resetCreditsBrief, maskToken, cursorIdentity } from "./account_format.js";
@@ -10,6 +10,7 @@ import { syncError } from "./usage_sync.js";
 import { mountSyncProgress, refreshSyncStatus } from "./sync_progress.js";
 import {
   USAGE_CACHE_PREFIX,
+  CODEX_SCAN_CACHE_PREFIX,
   USAGE_CACHE_EVENT,
   USAGE_CACHE_ORIGIN,
   CODEX_USAGE_CHANGED_EVENT,
@@ -1736,6 +1737,10 @@ async function doSwitch(id) {
       trayModal.finish(false, translate("trayPanel.cursorExecutableNotFoundConfigureItIn"));
       return;
     }
+    if (st.profileSwitch) {
+      await switchCursorProfile(trayModal, id, st);
+      return;
+    }
     const agreed = await trayModal.toConfirm(st.running
       ? { body: translate("trayPanel.cursorIsRunningSwitchingWillCloseIt"), confirmText: translate("accounts.closeAndSwitch"), danger: true }
       : { body: translate("accounts.useThisAccountForTheLocalLogin"), confirmText: translate("tray.switch") });
@@ -1882,7 +1887,7 @@ window.addEventListener(CODEX_USAGE_CHANGED_EVENT, (event) => {
 function scheduleOverviewFromCache(key) {
   forgetUsageCacheFromEvent(key);
   if (trayTab !== "overview") return;
-  if (key?.startsWith(`${USAGE_CACHE_PREFIX}scan2:`)) {
+  if (key?.startsWith(`${USAGE_CACHE_PREFIX}${CODEX_SCAN_CACHE_PREFIX}`)) {
     // GPT 的跨窗口写入只合并已有缓存，不能连带重试其它来源。
     const scope = dayScope();
     const next = buildOverviewData(scope, overviewErrors);

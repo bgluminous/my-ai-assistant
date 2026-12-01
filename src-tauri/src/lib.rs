@@ -22,7 +22,10 @@ mod http;
 mod launch;
 mod local_client;
 mod linked_clients;
+#[cfg_attr(target_os = "linux", path = "claude_desktop_linux.rs")]
 mod claude_desktop;
+#[cfg(target_os = "linux")]
+mod desktop_profiles;
 mod codex_auth_store;
 mod local_crypto;
 mod main_window;
@@ -116,9 +119,17 @@ pub fn run() {
                 ),
             }
             // 静默启动 = 开机自启动拉起 + 设置勾选静默；需在设置载入后判定
-            let silent = autostart_launch && settings::read(|s| s.autostart_silent).unwrap_or(false);
-            launch::set_silent_launch(silent);
+            #[cfg(target_os = "linux")]
+            if tray::setup(app.handle()).is_err() {
+                eprintln!("Desktop tray unavailable");
+            }
+            #[cfg(not(target_os = "linux"))]
             tray::setup(app.handle())?;
+            let silent = autostart_launch && settings::read(|s| s.autostart_silent).unwrap_or(false)
+                && tray::available(app.handle());
+            launch::set_silent_launch(silent);
+            #[cfg(target_os = "linux")]
+            tray::watch_host(app.handle());
             // 本机 Codex 客户端改写 auth.json 后，把同账号账户的凭据副本跟上（每分钟看一次修改时间）
             app_update::start(app.handle().clone());
             codex_local::start_local_sync(app.handle().clone());
@@ -145,6 +156,11 @@ pub fn run() {
             match event {
                 // 关闭按钮 = 缩到托盘继续后台运行（定时刷新不中断），托盘菜单「退出」才结束进程
                 tauri::WindowEvent::CloseRequested { api, .. } => {
+                    if window.label() == main_window::LABEL && !tray::available(window.app_handle()) {
+                        api.prevent_close();
+                        if !operations::paused() { window.app_handle().exit(0); }
+                        return;
+                    }
                     let _ = window.hide();
                     api.prevent_close();
                 }
@@ -193,6 +209,7 @@ pub fn run() {
             cursor_local::cursor_client_status,
             cursor_local::cursor_client_close,
             cursor_local::cursor_client_launch,
+            cursor_local::cursor_profile_switch,
             codex::codex_scan_sessions,
             codex_sync::codex_usage_sync_get,
             codex_sync::codex_usage_sync_set,
@@ -283,6 +300,10 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|_, event| {
-            if matches!(event, tauri::RunEvent::Exit) { opencode_clients::shutdown(); }
+            if matches!(event, tauri::RunEvent::Exit) {
+                opencode_clients::shutdown();
+                #[cfg(target_os = "linux")]
+                opencode_local::appimage_engine::clear();
+            }
         });
 }

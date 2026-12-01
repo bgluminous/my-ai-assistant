@@ -32,6 +32,7 @@ impl Failure {
             "stale_index" => "update.error.staleIndex",
             "invalid_json" | "index_identity" | "index_version" | "index_url" | "manifest_url" | "manifest_invalid" => "update.error.invalidJson",
             "signature" => "update.error.signature",
+            "package_format" => "update.error.packageFormat",
             "download" => "update.error.download",
             "install" => "update.error.install",
             "update_busy" => "update.error.updateBusy",
@@ -116,9 +117,10 @@ fn fail(app: &AppHandle, failure: Failure) -> Failure {
 fn platform() -> Result<&'static str> {
     if cfg!(all(windows, target_arch = "x86_64")) { Ok("windows-x64") }
     else if cfg!(all(target_os = "macos", target_arch = "aarch64")) { Ok("macos-arm64") }
+    else if cfg!(all(target_os = "linux", target_arch = "x86_64")) { Ok("linux-x64") }
     else { Err(Failure::new("unsupported_platform")) }
 }
-fn install_target() -> std::result::Result<&'static str, &'static str> {
+fn install_target(_app: &AppHandle) -> std::result::Result<&'static str, &'static str> {
     if cfg!(debug_assertions) { return Err("native.developmentBuildsCanCheckForUpdatesUse"); }
     #[cfg(windows)]
     {
@@ -145,16 +147,27 @@ fn install_target() -> std::result::Result<&'static str, &'static str> {
         std::fs::remove_file(&probe).map_err(|_| "native.theAppFolderIsReadOnlyUpdate")?;
         return Ok("darwin-aarch64");
     }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use tauri::{Manager, utils::{config::BundleType, platform::bundle_type}};
+        return match bundle_type() {
+            Some(BundleType::AppImage) => {
+                let image = _app.env().appimage.map(std::path::PathBuf::from).filter(|p| p.is_absolute() && p.is_file())
+                    .ok_or("native.thisPlatformRequiresAManualUpdate")?;
+                let parent = image.parent().ok_or("native.theAppFolderIsReadOnlyUpdate")?;
+                tempfile::NamedTempFile::new_in(parent).map_err(|_| "native.theAppFolderIsReadOnlyUpdate")?;
+                Ok("linux-x86_64-appimage")
+            }
+            Some(BundleType::Deb) => Ok("linux-x86_64-deb"),
+            Some(BundleType::Rpm) => Ok("linux-x86_64-rpm"),
+            _ => Err("native.thisPlatformRequiresAManualUpdate"),
+        };
+    }
     #[allow(unreachable_code)]
     Err("native.thisPlatformRequiresAManualUpdate")
 }
-fn artifact(version: &str, target: &str) -> String {
-    let name = match target {
-        "windows-x86_64-nsis" => format!("my-ai-assistant_{version}_x64-setup.exe"),
-        "windows-x86_64-msi" => format!("my-ai-assistant_{version}_x64_en-US.msi"),
-        _ => "my-ai-assistant.app.tar.gz".into(),
-    };
-    protocol::asset_url(version, &name)
+fn artifact(version: &str, target: &str) -> Option<String> {
+    protocol::installer_name(version, target).map(|name| protocol::asset_url(version, &name))
 }
 fn client() -> Result<update_http::Client> {
     let proxy = crate::proxy::current();
@@ -239,7 +252,7 @@ async fn prepare(app: &AppHandle, release: &Release, target: &str) -> Result<Upd
             tauri_plugin_updater::Error::ReleaseNotFound => Failure::new("manifest_missing"),
             _ => Failure::new("manifest_invalid"),
         })?.ok_or_else(|| Failure::new("manifest_invalid"))?;
-    if update.version != release.version || update.download_url.as_str() != artifact(&release.version, target)
+    if update.version != release.version || Some(update.download_url.as_str()) != artifact(&release.version, target).as_deref()
         || update.signature.trim().is_empty() {
         return Err(Failure::new("manifest_invalid"));
     }
@@ -309,7 +322,7 @@ pub async fn app_update_check(app: AppHandle) -> Result<View> {
             r.view.force_update = release.force_update;
             r.release = Some(release.clone());
         });
-        let manual_reason = match install_target() {
+        let manual_reason = match install_target(&app) {
             Err(reason) => Some(reason.to_string()),
             Ok(_) if !release.has_manifest() => Some("native.noAutomaticUpdatePackageIsAvailableFor".into()),
             Ok(target) => { prepare(&app, &release, target).await?; None }
@@ -341,7 +354,7 @@ pub async fn app_update_install(app: AppHandle, version: String) -> Result<View>
         let r = runtime().lock().unwrap_or_else(|e| e.into_inner());
         r.release.clone().filter(|v| v.version == version && r.view.can_install)
     }.ok_or_else(|| fail(&app, Failure::new("no_update")))?;
-    let target = install_target().map_err(|_| fail(&app, Failure::new("manual_only")))?;
+    let target = install_target(&app).map_err(|_| fail(&app, Failure::new("manual_only")))?;
     let cancel = Arc::new(Notify::new());
     change(&app, |r| {
         r.view.phase = "downloading".into(); r.view.error = None;
@@ -384,16 +397,42 @@ pub async fn app_update_install(app: AppHandle, version: String) -> Result<View>
         change(&app, |r| { r.view.phase = "installing".into(); r.cancel = None; });
         // Pause 留在阻塞任务中：未来被丢弃也不会提前放行业务操作。
         let (installed, _pause) = tauri::async_runtime::spawn_blocking(move || {
-            (update.install(bytes).map_err(install_error), pause)
+            (install_verified(&update, target, &bytes), pause)
         }).await.map_err(|_| Failure::new("install"))?;
         installed?;
-        // Windows updater 成功启动安装器后退出；macOS 安装完成需显式重启。
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         app.restart();
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         Ok(snapshot())
     }.await;
     result.map_err(|e| fail(&app, e))
+}
+
+// Update::download verifies the entire payload before this function is called.
+fn install_verified(update: &Update, _target: &str, bytes: &[u8]) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        if !protocol::linux_package_matches(_target, bytes) { return Err(Failure::new("package_format")); }
+        let package = match _target {
+            "linux-x86_64-deb" => Some(("update.deb", "/usr/bin/dpkg", "-i")),
+            "linux-x86_64-rpm" => Some(("update.rpm", "/usr/bin/rpm", "-U")),
+            _ => None,
+        };
+        if let Some((name, program, argument)) = package {
+            // Let the system authorization agent own the single prompt, including cancellation.
+            let dir = tempfile::tempdir().map_err(|_| Failure::new("install"))?;
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).map_err(|_| Failure::new("install"))?;
+            let status = std::process::Command::new("/usr/bin/pkexec").arg(program)
+                .arg(argument).arg(path).status().map_err(|_| Failure::new("install"))?;
+            return match status.code() {
+                Some(0) => Ok(()),
+                Some(126) => Err(Failure::new("cancelled")),
+                _ => Err(Failure::new("install")),
+            };
+        }
+    }
+    update.install(bytes).map_err(install_error)
 }
 
 pub fn open_browser(url: &str) -> std::result::Result<(), String> {
@@ -401,6 +440,8 @@ pub fn open_browser(url: &str) -> std::result::Result<(), String> {
         std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn()
     } else if cfg!(target_os = "macos") {
         std::process::Command::new("open").arg(url).spawn()
+    } else if cfg!(target_os = "linux") {
+        std::process::Command::new("xdg-open").arg(url).spawn()
     } else { return Err("open_failed".into()); };
     result.map(|_| ()).map_err(|_| "open_failed".into())
 }
@@ -617,9 +658,14 @@ mod tests {
     }
     #[test]
     fn installer_mapping_preserves_distribution() {
-        assert!(artifact("1.3.0", "windows-x86_64-nsis").ends_with("_x64-setup.exe"));
-        assert!(artifact("1.3.0", "windows-x86_64-msi").ends_with("_x64_en-US.msi"));
-        assert!(artifact("1.3.0", "darwin-aarch64").ends_with(".app.tar.gz"));
+        for (target, suffix) in [
+            ("windows-x86_64-nsis", "_x64-setup.exe"), ("windows-x86_64-msi", "_x64_en-US.msi"),
+            ("darwin-aarch64", ".app.tar.gz"), ("linux-x86_64-appimage", "_amd64.AppImage"),
+            ("linux-x86_64-deb", "_amd64.deb"), ("linux-x86_64-rpm", "-1.x86_64.rpm"),
+        ] {
+            assert!(artifact("1.3.0", target).unwrap().ends_with(suffix));
+        }
+        assert!(artifact("1.3.0", "linux-aarch64").is_none());
         assert!(Preferences::default().enabled);
     }
     #[test]

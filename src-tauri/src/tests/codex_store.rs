@@ -304,6 +304,316 @@ impl Drop for TempDir {
 }
 
 #[test]
+fn tier_download_is_atomic_scoped_and_never_forwarded() {
+    for stream in [TierStream::Legacy, TierStream::Sampling] {
+        let mut s = memory();
+        s.prepare_profile("p", "space", "epoch").unwrap();
+        let fact = TierFact { record_id: "a".repeat(64), tier: Tier::Fast };
+        let invalid = TierFact { record_id: "invalid".into(), tier: Tier::Ultrafast };
+        s.apply_tiers("p", stream, &[], "start").unwrap();
+        assert!(s.apply_tiers("p", stream, &[fact.clone(), invalid], "bad-page").is_err());
+        assert_eq!(s.tier_cursor("p", stream).unwrap().as_deref(), Some("start"));
+        assert!(s.tiers("p").unwrap().is_empty());
+        s.apply_tiers("p", stream, std::slice::from_ref(&fact), "end").unwrap();
+        assert!(s.pending_tiers("p", stream).unwrap().is_empty());
+        assert!(s.tiers("other-profile").unwrap().is_empty());
+        s.prepare_profile("p", "space", "new-epoch").unwrap();
+        assert!(s.tier_cursor("p", stream).unwrap().is_none());
+        assert_eq!(s.tiers("p").unwrap()[&fact.record_id].resolved(), Some(Tier::Fast));
+        s.prepare_profile("p", "other-space", "new-epoch").unwrap();
+        assert!(s.tiers("p").unwrap().is_empty());
+    }
+}
+
+#[test]
+fn fork_copy_uses_sampled_tier_over_the_other_devices_thread_default() {
+    let mut store = memory();
+    let original = event("parent", 10, 100);
+    let copy = event("fork", 10, 100);
+    let default = TierFact { record_id: original.record_id.clone(), tier: Tier::Fast };
+    let copy_id = copy.record_id.clone();
+    let records = vec![
+        (A.to_owned(), session("parent", None, 0)),
+        (A.to_owned(), original),
+        (B.to_owned(), session("fork", Some("parent"), 1000)),
+        (B.to_owned(), copy),
+    ];
+    store.apply_tiers("p", TierStream::Legacy, &[default], "default").unwrap();
+    for (tier, expected_model) in [
+        (Tier::Unknown, "gpt-test"),
+        (Tier::Ultrafast, "gpt-test-ultrafast"),
+    ] {
+        let sample = TierFact { record_id: copy_id.clone(), tier };
+        store.apply_tiers("p", TierStream::Sampling, &[sample], tier.as_str()).unwrap();
+        let observations = store.tiers("p").unwrap();
+        for selected in [vec![], vec![A.to_owned()], vec![B.to_owned()]] {
+            let (groups, _) = group_usage_rows(
+                records.clone(),
+                &observations,
+                &selected,
+                &TimeRange::new(None, None, None),
+            );
+            let rows: Vec<_> = groups.into_values().flatten().collect();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].model, expected_model);
+        }
+    }
+}
+
+#[test]
+fn reported_speed_markers_keep_model_names_and_conflicts_use_standard_prices() {
+    use crate::model_match::{display_key, resolve};
+    let prices = crate::pricing::defaults();
+    let fast = Tier::model("GPT-6.2-astra-fast-high", None);
+    assert_eq!(display_key(&prices, &fast), "gpt-6.2-astra-fast");
+    let conflict = Tier::model("gpt-6.2-astra-ultrafast-2026-11-18", Some(Tier::Fast));
+    assert_eq!(conflict, "gpt-6.2-astra-2026-11-18");
+    assert_eq!(resolve(&prices, &conflict).unwrap().0, "gpt-6.2-astra");
+    let native = Tier::model("grok-code-fast-1", None);
+    assert_eq!(resolve(&prices, &native).unwrap().0, "grok-code-fast-1");
+    let unpriced = Tier::model("gpt-6.1-terra", Some(Tier::Ultrafast));
+    assert!(resolve(&prices, &unpriced).is_none());
+}
+
+#[test]
+fn unset_sampling_tier_can_be_backfilled_on_both_devices() {
+    check_archived_thread_tier_backfill(true);
+}
+
+#[test]
+fn archived_thread_default_is_replaced_by_late_sampling_on_both_devices() {
+    check_archived_thread_tier_backfill(false);
+}
+
+fn check_archived_thread_tier_backfill(unset_first: bool) {
+    use crate::pricing::{aggregate_and_price_for, defaults};
+    use TierStream::{Legacy, Sampling};
+    let dir = TempDir::new();
+    let logs = dir.0.join("sessions");
+    std::fs::create_dir(&logs).unwrap();
+    let model = "gpt-6.2-astra";
+    let usage = json!({"input_tokens":12, "cached_input_tokens":2, "output_tokens":3});
+    let events = [
+        json!({"type":"session_meta", "payload":{"id":"thread"}}),
+        json!({"type":"turn_context", "payload":{"turn_id":"turn", "model":model}}),
+        json!({"type":"event_msg", "payload":{"type":"thread_settings_applied", "thread_id":"thread",
+            "thread_settings":{"model":model, "service_tier":"fast"}}}),
+        json!({"type":"event_msg", "timestamp":"2026-11-30T11:00:00Z",
+            "payload":{"type":"token_count", "info":{"last_token_usage":usage}}}),
+    ];
+    std::fs::write(
+        logs.join("rollout.jsonl"),
+        events.map(|e| e.to_string()).join("\n"),
+    )
+    .unwrap();
+    let db = Connection::open(dir.0.join("logs_2.sqlite")).unwrap();
+    db.execute_batch("CREATE TABLE logs(thread_id TEXT,target TEXT,feedback_log_body TEXT)")
+        .unwrap();
+    let sample = |tier: &str| {
+        let body = format!("turn_id=turn tags_json={}", json!({"service_tier":tier}));
+        db.execute("INSERT INTO logs VALUES ('thread','feedback_tags',?1)", [body]).unwrap();
+    };
+    let scan = || crate::codex::collect_sessions(Some(dir.0.to_string_lossy().into_owned())).0;
+    let open = |name: &str| Store::init(Connection::open(dir.0.join(name)).unwrap()).unwrap();
+    let mut local = open("writer.sqlite");
+    let mut peer = open("reader.sqlite");
+    local.prepare_profile("p", "space", "epoch").unwrap();
+    peer.prepare_profile("p", "space", "epoch").unwrap();
+    assert_eq!(local.ingest(scan()).unwrap(), 2);
+    let records = local.pending("p").unwrap();
+    let id = &records
+        .iter()
+        .find(|r| matches!(r.record, Record::Usage { .. }))
+        .unwrap()
+        .record_id;
+    local.acknowledge("p", &records).unwrap();
+    let device = Device { device_id: local.device_id().unwrap(), name: "Writer".into() };
+    let remote: Vec<_> = records.iter().cloned()
+        .map(|item| RemoteRecord { device_id: device.device_id.clone(), item }).collect();
+    peer.apply_page("p", &remote, &[device], "usage").unwrap();
+    let transfer = |from: &mut Store, to: &mut Store, stream, cursor: &str| {
+        let facts = from.pending_tiers("p", stream).unwrap();
+        to.apply_tiers("p", stream, &facts, cursor).unwrap();
+        from.acknowledge_tiers("p", stream, &facts).unwrap();
+        facts
+    };
+    let table = defaults();
+    let cost = |store: &Store, expected: &str| {
+        let (groups, _) = group_usage_rows(store.records("p").unwrap(), &store.tiers("p").unwrap(),
+            &[], &TimeRange::new(None, None, None));
+        let result = aggregate_and_price_for(groups.into_values().flatten().collect(), &table, None);
+        assert_eq!(result.models.len(), 1);
+        let usage = &result.models[0];
+        assert_eq!(usage.priced_as.as_deref(), Some(expected));
+        assert_eq!((usage.events, usage.total_tokens), (1, 15.0));
+        usage.equivalent_usd
+    };
+    let hints = transfer(&mut local, &mut peer, Legacy, "thread-default");
+    assert_eq!(hints, [TierFact { record_id: id.clone(), tier: Tier::Fast }]);
+    assert!(transfer(&mut local, &mut peer, Sampling, "no-sampling-yet").is_empty());
+    let fast_cost = cost(&local, "gpt-6.2-astra-fast");
+    assert_eq!(fast_cost, cost(&peer, "gpt-6.2-astra-fast"));
+    drop((local, peer));
+    let mut local = open("writer.sqlite");
+    let mut peer = open("reader.sqlite");
+
+    if unset_first {
+        sample("unset");
+        assert_eq!(local.ingest(scan()).unwrap(), 0);
+        let unsets = transfer(&mut local, &mut peer, Sampling, "pending-sample");
+        assert_eq!(unsets, [TierFact { record_id: id.clone(), tier: Tier::Unknown }]);
+        assert_eq!(cost(&local, model), cost(&peer, model));
+    }
+
+    // An older scan may already have stored and uploaded a provisional unknown.
+    local.db.execute("INSERT INTO local_tiers VALUES (?1,'unknown')", [id]).unwrap();
+    peer.db.execute("INSERT INTO remote_tiers VALUES ('p',?1,'unknown')", [id]).unwrap();
+    let legacy = TierFact { record_id: id.clone(), tier: Tier::Unknown };
+    peer.apply_tiers("p", Legacy, std::slice::from_ref(&legacy), "old").unwrap();
+    assert!(local.pending_tiers("p", Legacy).unwrap().is_empty());
+
+    sample("ultrafast");
+    assert_eq!(local.ingest(scan()).unwrap(), 0);
+    let facts = transfer(&mut local, &mut peer, Sampling, "backfill");
+    assert_eq!(facts, [TierFact { record_id: id.clone(), tier: Tier::Ultrafast }]);
+    peer.apply_tiers("p", Legacy, &hints, "replayed-default").unwrap();
+    peer.apply_tiers("p", Legacy, &[legacy], "replayed-unknown").unwrap();
+    transfer(&mut local, &mut peer, Legacy, "legacy-backfill");
+    let ultra_cost = cost(&local, "gpt-6.2-astra-ultrafast");
+    assert_eq!(ultra_cost, cost(&peer, "gpt-6.2-astra-ultrafast"));
+    assert!(ultra_cost > fast_cost);
+    assert!(local.pending("p").unwrap().is_empty());
+
+    // Fast was acknowledged as a default, but has never been acknowledged as a sample.
+    sample("fast");
+    assert_eq!(local.ingest(scan()).unwrap(), 0);
+    let conflict = transfer(&mut local, &mut peer, Sampling, "conflict");
+    assert_eq!(conflict, [TierFact { record_id: id.clone(), tier: Tier::Fast }]);
+    for store in [&local, &peer] {
+        assert_eq!(store.tiers("p").unwrap()[id].resolved(), Some(Tier::Unknown));
+    }
+    assert_eq!(cost(&local, model), cost(&peer, model));
+    let mut fresh = memory();
+    fresh.ingest(scan()).unwrap();
+    fresh.acknowledge("p", &records).unwrap();
+    let sent: Vec<_> = fresh.pending_tiers("p", Sampling).unwrap().into_iter().map(|f| f.tier).collect();
+    assert_eq!(sent, [Tier::Fast, Tier::Ultrafast]);
+}
+
+#[test]
+fn backfills_tiers_without_changing_usage_identity_or_token_totals() {
+    use crate::pricing::{aggregate_and_price_for, defaults};
+    let dir = TempDir::new();
+    let logs = dir.0.join("sessions");
+    std::fs::create_dir(&logs).unwrap();
+    let scan = || crate::codex::collect_sessions(Some(dir.0.to_string_lossy().into_owned())).0;
+    let model = "gpt-6.2-astra";
+    let mut events = vec![json!({"type":"session_meta","payload":{"id":"thread"}})];
+    let mut settings = Vec::new();
+    for turn in 0..20 {
+        let id = format!("turn-{turn}");
+        let usage =
+            json!({"input_tokens":12,"cached_input_tokens":2,"output_tokens":3,"total_tokens":15});
+        let total = json!({"input_tokens":12*(turn+1),"cached_input_tokens":2*(turn+1),
+            "output_tokens":3*(turn+1),"total_tokens":15*(turn+1)});
+        events.push(json!({"type":"turn_context","payload":{"turn_id":id,"model":model}}));
+        settings.push(events.len());
+        events.push(json!({"type":"token_usage_record","payload":{"thread_id":"thread","turn_id":id,"usage":usage}}));
+        events.push(
+            json!({"type":"event_msg","timestamp":"2026-11-30T11:00:00Z","payload":{
+            "type":"token_count","info":{"last_token_usage":usage,"total_token_usage":total}}}),
+        );
+    }
+    let path = logs.join("rollout.jsonl");
+    let write = |events: &[serde_json::Value]| {
+        std::fs::write(
+            &path,
+            events
+                .iter()
+                .map(serde_json::Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap()
+    };
+    write(&events);
+    let mut s = memory();
+    assert_eq!(s.ingest(scan()).unwrap(), 21);
+    let original: Vec<_> = s
+        .pending("p")
+        .unwrap()
+        .into_iter()
+        .map(|r| r.record_id)
+        .collect();
+    let db = Connection::open(dir.0.join("logs_2.sqlite")).unwrap();
+    db.execute_batch("CREATE TABLE logs(thread_id TEXT,target TEXT,feedback_log_body TEXT)")
+        .unwrap();
+    let tag = |thread, turn, tier| {
+        let body = format!("turn_input{{turn.id=\"turn-{turn}\"}}:run_sampling_request{{turn_id=turn-{turn}}} tags_json={}",
+            json!({"service_tier":tier,"feature.fast_mode":true}));
+        db.execute(
+            "INSERT INTO logs VALUES (?1,'feedback_tags',?2)",
+            params![thread, body],
+        )
+        .unwrap();
+    };
+    for t in 0..16 {
+        tag("thread", t, if t < 6 { "default" } else { "priority" });
+    }
+    tag("thread", 17, "unset");
+    tag("thread", 18, "priority");
+    tag("thread", 18, "default");
+    tag("other-thread", 19, "priority");
+    // Late SQLite evidence must enrich even a cached JSONL. Then add one JSONL-only Ultrafast turn.
+    assert_eq!(s.ingest(scan()).unwrap(), 0);
+    events.insert(
+        settings[16],
+        json!({"type":"event_msg","payload":{"type":"thread_settings_applied",
+        "thread_id":"thread","thread_settings":{"model":model,"service_tier":"ultrafast"}}}),
+    );
+    events.insert(
+        settings[17] + 1,
+        json!({"type":"event_msg","payload":{"type":"thread_settings_applied",
+        "thread_id":"thread","thread_settings":{"model":model,"service_tier":"unset"}}}),
+    );
+    write(&events);
+    assert_eq!(s.ingest(scan()).unwrap(), 0);
+    assert_eq!(
+        s.pending("p")
+            .unwrap()
+            .into_iter()
+            .map(|r| r.record_id)
+            .collect::<Vec<_>>(),
+        original
+    );
+    std::fs::remove_file(path).unwrap();
+    assert!(scan().is_empty());
+    let (groups, _) = group_usage_rows(
+        s.records("p").unwrap(),
+        &s.tiers("p").unwrap(),
+        &[],
+        &TimeRange::new(None, None, None),
+    );
+    let agg = aggregate_and_price_for(groups.into_values().flatten().collect(), &defaults(), None);
+    assert_eq!(agg.total_tokens, 300.0);
+    assert_eq!(agg.models.len(), 3);
+    assert_eq!(agg.daily[0].models.len(), 3);
+    for (name, count, price) in [
+        (model, 9, model), // Six explicit Standard turns plus three without a clear tier.
+        ("gpt-6.2-astra-fast", 10, "gpt-6.2-astra-fast"),
+        ("gpt-6.2-astra-ultrafast", 1, "gpt-6.2-astra-ultrafast"),
+    ] {
+        let m = agg.models.iter().find(|m| m.model == name).unwrap();
+        assert_eq!(m.events, count);
+        assert_eq!(m.total_tokens, count as f64 * 15.0);
+        assert_eq!(m.priced_as.as_deref(), Some(price));
+        let daily = agg.daily[0].models.iter().find(|m| m.model == name).unwrap();
+        assert_eq!(daily.tokens, m.total_tokens);
+    }
+    assert_eq!(agg.daily[0].tokens, agg.total_tokens);
+}
+
+#[test]
 fn real_logs_are_private_idempotent_and_survive_deletion_and_restart() {
     let temp = TempDir::new();
     let logs = temp.0.join("sessions");
@@ -360,6 +670,7 @@ fn legacy_file_identity_persists_but_is_not_shared_between_devices() {
         rows: vec![crate::codex::CachedRow {
             ts: None,
             key: None,
+            attribution: Default::default(),
             row: TokenRow {
                 model: "unknown".into(),
                 input: 1.0,

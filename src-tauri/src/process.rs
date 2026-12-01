@@ -10,8 +10,11 @@ pub struct ProcessInfo {
     pub exe: Option<PathBuf>,
 }
 
-/// 当前可见进程。Windows 走 Toolhelp + 映像路径；macOS 解析 `ps`；其它平台空列表。
+/// Linux 只枚举当前用户能确认归属的进程。
 pub fn list_processes() -> Vec<ProcessInfo> {
+    #[cfg(target_os = "linux")]
+    return linux_processes();
+    #[cfg(not(target_os = "linux"))]
     if cfg!(target_os = "windows") {
         list_windows()
     } else if cfg!(target_os = "macos") {
@@ -19,6 +22,24 @@ pub fn list_processes() -> Vec<ProcessInfo> {
     } else {
         Vec::new()
     }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_processes() -> Vec<ProcessInfo> {
+    use std::{fs, os::unix::fs::MetadataExt};
+    let Ok(owner) = fs::metadata("/proc/self") else { return Vec::new() };
+    let Ok(entries) = fs::read_dir("/proc") else { return Vec::new() };
+    entries.flatten().filter_map(|entry| {
+        let pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
+        if entry.metadata().ok()?.uid() != owner.uid() { return None; }
+        let dir = entry.path();
+        let exe = fs::read_link(dir.join("exe")).ok()?;
+        let stat = fs::read_to_string(dir.join("stat")).ok()?;
+        // comm is parenthesized and may itself contain spaces or ')'.
+        let parent_pid = stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()?;
+        let name = exe.file_name()?.to_string_lossy().into_owned();
+        Some(ProcessInfo { pid, parent_pid, name, exe: Some(exe) })
+    }).collect()
 }
 
 #[cfg(windows)]
@@ -181,6 +202,26 @@ pub fn family(processes: &[ProcessInfo], roots: &[u32]) -> Vec<ProcessInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_detects_only_the_selected_executable() {
+        use std::{fs, process::Command};
+        use crate::local_client::linux::desktop_pids;
+        let temp = tempfile::tempdir().unwrap();
+        let gui = temp.path().join("gui");
+        let cli = temp.path().join("cli");
+        for file in [&gui, &cli] { fs::copy("/bin/sleep", file).unwrap(); }
+        let mut desktop = Command::new(&gui).arg("15").spawn().unwrap();
+        let mut terminal = Command::new(&cli).arg("15").spawn().unwrap();
+        let matched = desktop_pids(&gui, &["gui"]);
+        let _ = desktop.kill();
+        let _ = desktop.wait();
+        assert!(terminal.try_wait().unwrap().is_none());
+        let _ = terminal.kill();
+        let _ = terminal.wait();
+        assert_eq!(matched, vec![desktop.id()]);
+    }
+
     #[test] fn gui_family_excludes_cli_launched_from_a_terminal() {
         let process=|pid,parent_pid,name:&str|ProcessInfo{pid,parent_pid,name:name.into(),exe:Some(name.into())};
         let all=vec![process(10,1,"Desktop"),process(11,10,"bundled-cli"),process(12,11,"worker"),process(20,2,"bundled-cli")];

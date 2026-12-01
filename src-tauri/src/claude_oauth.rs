@@ -41,17 +41,7 @@ fn random_urlsafe(bytes: usize) -> Result<String, String> {
 }
 
 fn open_in_browser(url: &str) -> bool {
-    if cfg!(target_os = "windows") {
-        // rundll32 属 GUI 子系统不闪终端窗口，且参数原样传递（URL 含 & 也安全）
-        std::process::Command::new("rundll32")
-            .args(["url.dll,FileProtocolHandler", url])
-            .spawn()
-            .is_ok()
-    } else if cfg!(target_os = "macos") {
-        std::process::Command::new("open").arg(url).spawn().is_ok()
-    } else {
-        false
-    }
+    crate::app_update::open_browser(url).is_ok()
 }
 
 #[derive(Debug, Serialize)]

@@ -39,7 +39,7 @@ pub fn config_dir() -> Option<PathBuf> {
     } else if cfg!(target_os = "macos") {
         home_dir().map(|h| h.join("Library").join("Application Support"))
     } else {
-        env_nonempty("XDG_CONFIG_HOME").or_else(|| home_dir().map(|h| h.join(".config")))
+        env_nonempty("XDG_CONFIG_HOME").filter(|p| p.is_absolute()).or_else(|| home_dir().map(|h| h.join(".config")))
     }
 }
 
@@ -145,6 +145,6 @@ pub fn data_local_dir() -> Option<PathBuf> {
     } else if cfg!(target_os = "macos") {
         config_dir()
     } else {
-        env_nonempty("XDG_DATA_HOME").or_else(|| home_dir().map(|h| h.join(".local").join("share")))
+        env_nonempty("XDG_DATA_HOME").filter(|p| p.is_absolute()).or_else(|| home_dir().map(|h| h.join(".local").join("share")))
     }
 }

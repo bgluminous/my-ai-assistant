@@ -61,6 +61,28 @@ pub fn release_page(version: Option<&str>) -> String {
 pub fn asset_url(version: &str, name: &str) -> String {
     format!("{RELEASES}/download/v{version}/{name}")
 }
+pub fn installer_name(version: &str, target: &str) -> Option<String> {
+    Some(match target {
+        "windows-x86_64-nsis" => format!("my-ai-assistant_{version}_x64-setup.exe"),
+        "windows-x86_64-msi" => format!("my-ai-assistant_{version}_x64_en-US.msi"),
+        "darwin-aarch64" => "my-ai-assistant.app.tar.gz".into(),
+        "linux-x86_64-appimage" => format!("my-ai-assistant_{version}_amd64.AppImage"),
+        "linux-x86_64-deb" => format!("my-ai-assistant_{version}_amd64.deb"),
+        "linux-x86_64-rpm" => format!("my-ai-assistant-{version}-1.x86_64.rpm"),
+        _ => return None,
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn linux_package_matches(target: &str, bytes: &[u8]) -> bool {
+    match target {
+        "linux-x86_64-deb" => bytes.starts_with(b"!<arch>\ndebian-binary"),
+        "linux-x86_64-rpm" => bytes.starts_with(&[0xed, 0xab, 0xee, 0xdb]),
+        "linux-x86_64-appimage" => bytes.starts_with(b"\x7fELF\x02\x01")
+            && bytes.get(8..11) == Some(b"AI\x02") && bytes.get(18..20) == Some(&[62, 0]),
+        _ => false,
+    }
+}
 pub fn manifest_url(version: &str, platform: &str) -> String {
     asset_url(version, &format!("updater-{platform}.json"))
 }
@@ -74,6 +96,7 @@ impl Release {
             let name = match platform {
                 "windows-x64" => format!("my-ai-assistant_{}_x64-setup.exe", self.version),
                 "macos-arm64" => format!("my-ai-assistant_{}_aarch64.dmg", self.version),
+                "linux-x64" => installer_name(&self.version, "linux-x86_64-appimage").ok_or("unsupported_platform")?,
                 _ => return Err("unsupported_platform"),
             };
             if *url != asset_url(&self.version, &name) { return Err("index_url"); }
@@ -144,5 +167,30 @@ mod tests {
         assert!(r.validate("windows-x64").is_ok());
         assert_eq!(release_page(Some("oops")), RELEASES);
         assert_eq!(release_page(Some("1.3.0")), format!("{RELEASES}/tag/v1.3.0"));
+    }
+
+    #[test]
+    fn linux_index_uses_the_appimage_for_manual_download() {
+        let mut release = fixture();
+        release.platform_code = "linux-x64".into();
+        let url = |name| Some(asset_url("1.3.0", name));
+        release.download_url = url("my-ai-assistant_1.3.0_amd64.AppImage");
+        release.extra = Some(serde_json::json!({"updater":{"manifestUrl":manifest_url("1.3.0","linux-x64")}}));
+        assert!(release.validate("linux-x64").is_ok());
+        release.download_url = url("my-ai-assistant_1.3.0_amd64.deb");
+        assert_eq!(release.validate("linux-x64"), Err("index_url"));
+    }
+
+    #[test]
+    fn linux_refuses_wrong_packages_even_at_the_expected_download_url() {
+        let mut image = [0u8; 20];
+        image[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        image[8..11].copy_from_slice(b"AI\x02");
+        image[18] = 62;
+        assert!(linux_package_matches("linux-x86_64-appimage", &image));
+        assert!(!linux_package_matches("linux-x86_64-deb", &image));
+        image[18] = 183;
+        assert!(!linux_package_matches("linux-x86_64-appimage", &image));
+        assert!(!linux_package_matches("linux-x86_64-rpm", b"!<arch>\ndebian-binary"));
     }
 }

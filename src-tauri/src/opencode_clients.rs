@@ -25,7 +25,7 @@ impl Drop for NativeServer {
     fn drop(&mut self) {
         #[cfg(windows)]
         self._job.close();
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let _ = Command::new("kill")
                 .args(["-TERM", &self.child.id().to_string()])
@@ -94,7 +94,7 @@ impl NativeServer {
         getrandom::getrandom(&mut random).map_err(|_| "random_failed")?;
         let password: String = random.iter().map(|b| format!("{b:02x}")).collect();
         let mut command = Command::new(exe);
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             // Positional arguments keep paths out of shell source. The monitor owns
             // only this helper and stops it if the assistant is terminated abruptly.
@@ -153,7 +153,13 @@ impl NativeServer {
                 return Err("opencode_cli_failed".into());
             }
             if let Ok(info) = server.request("get", "/api/info", None, Duration::from_millis(500)) {
+                #[cfg(target_os = "linux")]
+                let owned = crate::process::family(&crate::process::list_processes(), &[server.child.id()])
+                    .iter().any(|p| Some(u64::from(p.pid)) == info["pid"].as_u64());
+                #[cfg(not(target_os = "linux"))]
+                let owned = false;
                 if info["pid"].as_u64() == Some(u64::from(server.child.id()))
+                    || owned
                     || cfg!(target_os = "macos")
                         && info["version"]
                             .as_str()
@@ -382,7 +388,7 @@ fn resolve_targets(selection: Option<common::SwitchTarget>) -> Result<(Vec<Targe
     common::selected_clients(selection,cli.is_some(),desktop.is_some())?;
     // Prefer the bundled engine when a shared database is encountered.
     if let Some(app) = &desktop {
-        let cli = local::bundled_cli(app).ok_or("opencode_desktop_cli_not_found")?;
+        let cli = local::desktop_engine(app)?;
         let db = local::database_for(&cli, &cfg.desktop_db_path)?;
         add_target(&mut targets, cli, db, "desktop");
     }

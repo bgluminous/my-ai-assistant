@@ -63,10 +63,11 @@ let database;
 let backend;
 let proxy;
 const ports = [];
-let dropPush = false;
+let dropUploadPath = null;
 let dropChangeAt = 0;
 let changeCount = 0;
 let legacyMode = false;
+let tierSamples = true;
 let closed = false;
 
 async function closeServer(server) {
@@ -183,7 +184,9 @@ try {
         for await (const chunk of req) { size += chunk.length; if (size > 4096) throw new Error(); chunks.push(chunk); }
         const body = JSON.parse(Buffer.concat(chunks).toString());
         switch (body.action) {
-          case "drop-push-response": dropPush = true; break;
+          case "drop-push-response": dropUploadPath = "/api/v1/codex-usage/push"; break;
+          case "drop-tier-response": dropUploadPath = "/api/v1/codex-usage/tiers"; break;
+          case "drop-sample-response": dropUploadPath = "/api/v1/codex-usage/tiers/samples"; break;
           case "drop-second-page": dropChangeAt = 2; changeCount = 0; break;
           case "restart": await closeServer(backend); await startBackend(); break;
           case "epoch":
@@ -202,6 +205,10 @@ try {
             assert.equal(typeof body.enabled, "boolean");
             legacyMode = body.enabled;
             break;
+          case "tier-samples":
+            assert.equal(typeof body.enabled, "boolean");
+            tierSamples = body.enabled;
+            break;
           default: throw new Error();
         }
         res.setHeader("Content-Type", "application/json");
@@ -211,6 +218,12 @@ try {
     }
     if (!req.url.startsWith("/maa/")) { res.writeHead(404).end(); return; }
     const path = req.url.slice(4);
+    const route = path.split("?")[0];
+    if ((legacyMode && route === "/api/v1/codex-usage/tiers") ||
+        ((legacyMode || !tierSamples) && route === "/api/v1/codex-usage/tiers/samples")) {
+      res.writeHead(404).end();
+      return;
+    }
     if (legacyMode && path.startsWith("/api/v1/codex-usage/changes?") &&
         new URL(path, "http://localhost").searchParams.has("excludeDeviceId")) {
       res.writeHead(400, { "Content-Type": "application/json" }).end('{"code":"invalid_request"}');
@@ -218,14 +231,15 @@ try {
     }
     const upstream = httpRequest({ host: "127.0.0.1", port: backend.address().port,
       method: req.method, path, headers: req.headers }, (response) => {
-      const isPush = path === "/api/v1/codex-usage/push";
+      const loseUpload = req.method === "POST" && path === dropUploadPath;
       const isChanges = path.startsWith("/api/v1/codex-usage/changes?");
-      if (legacyMode && path === "/api/v1/codex-usage/handshake" && response.statusCode === 200) {
+      if ((legacyMode || !tierSamples) && path === "/api/v1/codex-usage/handshake" && response.statusCode === 200) {
         const chunks = [];
         response.on("data", chunk => chunks.push(chunk));
         response.on("end", () => {
           const handshake = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-          delete handshake.capabilities;
+          if (legacyMode) delete handshake.capabilities;
+          else handshake.capabilities = handshake.capabilities.filter(c => c !== "service-tier-samples-v1");
           const body = Buffer.from(JSON.stringify(handshake));
           const headers = { ...response.headers, "content-length": body.length };
           delete headers["transfer-encoding"];
@@ -235,9 +249,9 @@ try {
         return;
       }
       const loseResponse = response.statusCode === 200 &&
-        ((isPush && dropPush) || (isChanges && dropChangeAt > 0 && ++changeCount === dropChangeAt));
+        (loseUpload || (isChanges && dropChangeAt > 0 && ++changeCount === dropChangeAt));
       if (loseResponse) {
-        if (isPush) dropPush = false;
+        if (loseUpload) dropUploadPath = null;
         else dropChangeAt = 0;
         response.resume();
         response.once("end", () => res.destroy());
@@ -250,7 +264,8 @@ try {
     req.pipe(upstream);
   }));
   console.log("Running actual MAA Rust sync over HTTPS /maa prefix against the server's HTTP routes and MySQL mappers");
-  await processRun(executable, ["live_server_interoperability", "--ignored", "--nocapture", "--test-threads=1"], {
+  const test = process.argv[3] === "--tiers-only" ? "live_server_interoperability_service_tiers" : "live_server_interoperability";
+  await processRun(executable, [test, "--ignored", "--nocapture", "--test-threads=1"], {
     stream: true,
     env: { ...safeEnv, MAA_TEST_SERVER_URL: `https://127.0.0.1:${proxy.address().port}/maa`,
       MAA_TEST_CA: join(temporary, "ca.pem"), MAA_TEST_ROOT: temporary, MAA_TEST_CONTROL_KEY: controlKey },

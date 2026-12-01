@@ -10,7 +10,8 @@ my-ai-assistant 是一款管理 Cursor、ChatGPT、Claude 和 OpenCode 账户的
 在一个窗口就能看到哪个账户还有可用额度、何时重置，以及各模型用了多少 Token。
 用量数据默认保存在本机，也可以在自己的设备间同步 GPT 用量。
 
-提供 Windows x64 安装版、便携版及 macOS Apple Silicon 版。
+提供 Windows x64 安装版和便携版、macOS Apple Silicon 版，
+以及 Linux x86_64 版（AppImage、deb、RPM）。
 [下载应用](https://github.com/bgluminous/my-ai-assistant/releases) ·
 [使用指南](docs/guide.zh-CN.md)
 

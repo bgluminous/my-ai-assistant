@@ -40,6 +40,7 @@ fn row(ts_ms: i64, key: Option<UsageKey>, input: f64) -> CachedRow {
     CachedRow {
         ts,
         key,
+        attribution: Default::default(),
         row: TokenRow {
             model: "gpt-5".into(),
             input,

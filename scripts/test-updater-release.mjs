@@ -5,9 +5,21 @@ import { mkdtemp, readFile, writeFile, mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve, dirname } from "node:path";
 import { execFileSync } from "node:child_process";
-import { artifacts, buildManifest, validateManifest, verifySignature } from "../ci/updater-manifest.mjs";
+import { artifacts, buildManifest, validateManifest, verifyPackageFormat, verifySignature } from "../ci/updater-manifest.mjs";
 
-test("real Tauri signatures, both installer types, identity and immutable manifests", async () => {
+function fixtureBytes(target, name) {
+  let header = Buffer.alloc(0);
+  if (target.endsWith("-appimage")) {
+    header = Buffer.alloc(20);
+    header.set([0x7f, 0x45, 0x4c, 0x46, 2, 1]);
+    header.set([0x41, 0x49, 2], 8);
+    header.writeUInt16LE(62, 18);
+  } else if (target.endsWith("-deb")) header = Buffer.from("!<arch>\ndebian-binary");
+  else if (target.endsWith("-rpm")) header = Buffer.from([0xed, 0xab, 0xee, 0xdb]);
+  return Buffer.concat([header, Buffer.from(name)]);
+}
+
+test("real Tauri signatures, package-specific targets and immutable manifests", async () => {
   const root = await mkdtemp(join(tmpdir(), "maa-updater-test-"));
   const cli = resolve("node_modules/@tauri-apps/cli/tauri.js");
   const run = (...args) => execFileSync(process.execPath, [cli, "signer", ...args], { stdio: "pipe", windowsHide: true,
@@ -18,11 +30,11 @@ test("real Tauri signatures, both installer types, identity and immutable manife
     const pubkey = (await readFile(`${key}.pub`, "utf8")).trim();
     const config = join(root, "config.json");
     await writeFile(config, JSON.stringify({ version: "1.3.0", plugins: { updater: { pubkey } } }));
-    for (const platform of ["windows-x64", "macos-arm64"]) {
+    for (const platform of ["windows-x64", "macos-arm64", "linux-x64"]) {
       const dir = join(root, platform); await mkdir(dir);
-      for (const name of Object.values(artifacts(platform, "1.3.0"))) {
+      for (const [target, name] of Object.entries(artifacts(platform, "1.3.0"))) {
         const path = join(dir, name);
-        await writeFile(path, `signed fixture ${platform} ${name}`);
+        await writeFile(path, fixtureBytes(target, name));
         run("sign", "-f", key, path);
       }
       const input = join(dir, "registration.json");
@@ -31,6 +43,20 @@ test("real Tauri signatures, both installer types, identity and immutable manife
       } }));
       const manifest = await buildManifest(platform, dir, input, config);
       assert.equal(manifest.version, "1.3.0");
+      if (platform === "linux-x64") {
+        assert.deepEqual(artifacts(platform, "1.3.0"), {
+          "linux-x86_64-appimage": "my-ai-assistant_1.3.0_amd64.AppImage",
+          "linux-x86_64-deb": "my-ai-assistant_1.3.0_amd64.deb",
+          "linux-x86_64-rpm": "my-ai-assistant-1.3.0-1.x86_64.rpm",
+        });
+        const wrong = structuredClone(manifest);
+        wrong.platforms["linux-x86_64-rpm"] = wrong.platforms["linux-x86_64-deb"];
+        assert.throws(() => validateManifest(wrong, platform, "1.3.0"), /E_MANIFEST_ASSET/);
+        const deb = await readFile(join(dir, "my-ai-assistant_1.3.0_amd64.deb"));
+        verifySignature(deb, manifest.platforms["linux-x86_64-deb"].signature, pubkey);
+        assert.throws(() => verifyPackageFormat("linux-x86_64-appimage", deb), /E_PACKAGE_FORMAT/);
+        assert.throws(() => verifyPackageFormat("linux-x86_64-rpm", deb), /E_PACKAGE_FORMAT/);
+      }
       assert.deepEqual(await buildManifest(platform, dir, input, config), manifest);
       const manifestPath = join(dir, `updater-${platform}.json`);
       await writeFile(manifestPath, "{}");

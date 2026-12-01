@@ -10,6 +10,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+PLATFORMS = ['windows-x64', 'macos-arm64', 'linux-x64']
 
 
 def fake_gh(args):
@@ -107,9 +108,9 @@ class ReleaseTests(unittest.TestCase):
         return self.run_sh('scripts/version-publish/check-version.sh', '--branch',
                            branch or self.branch, expected=expected, env=env)
 
-    def test_current_version_and_two_platforms(self):
+    def test_current_version_and_three_platforms(self):
         self.assertEqual(self.run_sh('ci/read-version.sh').stdout.strip(), self.version)
-        self.assertIn('platforms=2', self.gate().stdout)
+        self.assertIn('platforms=3', self.gate().stdout)
         self.assertFalse((self.work / 'release-out').exists())
 
     def test_branch_case_canonical_form_and_version(self):
@@ -143,7 +144,7 @@ class ReleaseTests(unittest.TestCase):
     def test_settings_are_data_and_reject_secrets_duplicates_and_unknown_platforms(self):
         original = (self.work / '.version-settings').read_text(encoding="utf-8")
         cases = [original + 'GITHUB_REGISTRY_TOKEN=fake\n', original + 'RELEASE_BACKEND=github\n',
-                 original.replace('windows-x64 macos-arm64', 'linux-x64'),
+                 original.replace('linux-x64', 'linux-arm64'),
                  original.replace('GITHUB_REGISTRY_BRANCH=main', 'GITHUB_REGISTRY_BRANCH=$(touch injected)')]
         for text in cases:
             self.write('.version-settings', text)
@@ -159,9 +160,9 @@ class ReleaseTests(unittest.TestCase):
         self.write('notes.txt', self.changelog)
         self.run_sh('ci/register-release.sh', 'prepare', self.branch, 'notes.txt')
 
-    def test_prepare_both_platforms_offline(self):
+    def test_prepare_all_platforms_offline(self):
         self.prepare()
-        for platform in ['windows-x64', 'macos-arm64']:
+        for platform in PLATFORMS:
             raw = (self.work / 'release-out' / platform / 'release.json').read_text(encoding="utf-8")
             self.assertIn('版本发布测试', raw)
             self.assertNotIn(r'\u7248\u672c', raw)
@@ -203,11 +204,12 @@ esac
         changelog = self.write_workflow_notes()
         self.assertEqual(changelog, self.changelog)
         notes = (self.work / 'notes.md').read_text(encoding='utf-8')
-        for text in ['## 下载', '## 变更', '_x64-setup.exe', 'SmartScreen', 'xattr -cr', '完整对比：']:
+        for text in ['## 下载', '## 变更', '_x64-setup.exe', '_amd64.AppImage', '_amd64.deb',
+                     '-1.x86_64.rpm', 'SmartScreen', 'xattr -cr', '完整对比：']:
             self.assertIn(text, notes)
             self.assertNotIn(text, changelog)
         self.assertEqual(notes.count(changelog), 1)
-        for platform in ['windows-x64', 'macos-arm64']:
+        for platform in PLATFORMS:
             record = json.loads((self.work / 'release-out' / platform / 'release.json').read_text(encoding='utf-8'))
             self.assertEqual(record['changelog'], changelog)
 
@@ -215,7 +217,7 @@ esac
         changelog = self.write_workflow_notes(previous='')
         self.assertEqual(changelog, self.changelog)
         self.assertNotIn('完整对比：', (self.work / 'notes.md').read_text(encoding='utf-8'))
-        for platform in ['windows-x64', 'macos-arm64']:
+        for platform in PLATFORMS:
             record = json.loads((self.work / 'release-out' / platform / 'release.json').read_text(encoding='utf-8'))
             self.assertEqual(record['changelog'], changelog)
 
@@ -288,7 +290,8 @@ esac
 if [ "$1" = validate ]; then exit 0; fi
 printf '%s\\n' "$GITHUB_RELEASE_TAG" "$GITHUB_RELEASE_ASSET_NAME" "$RELEASE_PLATFORM_CODE" "$@" > invocation
 ''')
-        for platform, suffix in [('windows-x64', '_x64-setup.exe'), ('macos-arm64', '_aarch64.dmg')]:
+        for platform, suffix in [('windows-x64', '_x64-setup.exe'), ('macos-arm64', '_aarch64.dmg'),
+                                 ('linux-x64', '_amd64.AppImage')]:
             self.run_sh('ci/register-release.sh', 'publish', self.branch, platform)
             invocation = (self.work / 'invocation').read_text(encoding="utf-8").splitlines()
             self.assertEqual(invocation[:3], ['v' + self.version, 'my-ai-assistant_' + self.version + suffix, platform])

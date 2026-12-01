@@ -5,7 +5,6 @@ use crate::pricing::{ModelPrice, PricingTable};
 const PROVIDER_PREFIXES: &[&str] = &["cursor-"];
 
 /// 思考 / 努力度等修饰后缀：同一模型的不同等级同价，剥掉后按基础模型计价。
-/// 不含 `-fast`——Fast 模式是单独计价的变体，见 [`FAST_SUFFIX`]。
 const EFFORT_SUFFIXES: &[&str] = &[
     "-xhigh-thinking",
     "-high-thinking",
@@ -30,6 +29,24 @@ const EFFORT_SUFFIXES: &[&str] = &[
 /// 价格表里 Fast 变体的键 = 基础模型规范键 + `-fast`（如 grok-4.6-fast、claude-4.8-opus-fast）。
 /// 本体名字就带 fast 的独立模型（grok-4-fast、grok-code-fast-1）靠精确收录优先命中，不受影响。
 const FAST_SUFFIX: &str = "-fast";
+const ULTRAFAST_SUFFIX: &str = "-ultrafast";
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Speed {
+    Standard,
+    Fast,
+    Ultrafast,
+}
+
+impl Speed {
+    fn suffix(self) -> &'static str {
+        match self {
+            Self::Standard => "",
+            Self::Fast => FAST_SUFFIX,
+            Self::Ultrafast => ULTRAFAST_SUFFIX,
+        }
+    }
+}
 
 pub(crate) const DEEPSEEK_FLASH: &str = "deepseek-flash";
 
@@ -43,9 +60,12 @@ fn deepseek_flash_display_key(raw: &str) -> Option<String> {
             break;
         }
     }
-    let mut fast = false;
-    while let Some(was_fast) = strip_one_modifier(&mut key) {
-        fast |= was_fast;
+    let mut speed = Speed::Standard;
+    while let Some(modifier) = strip_one_modifier(&mut key) {
+        speed = speed.max(modifier);
+    }
+    if speed == Speed::Ultrafast {
+        return None;
     }
     let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let (mut name, suffix) = if let Some(suffix) = key.strip_prefix(DEEPSEEK_FLASH) {
@@ -63,9 +83,7 @@ fn deepseek_flash_display_key(raw: &str) -> Option<String> {
         return None;
     }
     name.push_str(suffix);
-    if fast {
-        name.push_str(FAST_SUFFIX);
-    }
+    name.push_str(speed.suffix());
     Some(name)
 }
 
@@ -159,71 +177,112 @@ fn ends_with_digit(s: &str) -> bool {
     s.bytes().last().is_some_and(|b| b.is_ascii_digit())
 }
 
-/// 从末尾剥掉一个修饰后缀。返回 Some(true) 表示剥掉的是 Fast 标记，Some(false) 表示 effort 后缀，
-/// None 表示没有可剥的后缀。列表里的复合后缀（-high-thinking）排在单段之前，保证一次剥整段。
-fn strip_one_modifier(key: &mut String) -> Option<bool> {
-    if key.len() > FAST_SUFFIX.len() && key.ends_with(FAST_SUFFIX) {
-        key.truncate(key.len() - FAST_SUFFIX.len());
-        return Some(true);
+/// 从末尾剥掉一个档位或思考修饰。思考后缀返回 Standard，保留之前识别的档位。
+fn strip_one_modifier(key: &mut String) -> Option<Speed> {
+    for speed in [Speed::Ultrafast, Speed::Fast] {
+        let suffix = speed.suffix();
+        if key.len() > suffix.len() && key.ends_with(suffix) {
+            key.truncate(key.len() - suffix.len());
+            return Some(speed);
+        }
     }
     for suffix in EFFORT_SUFFIXES {
         if key.len() > suffix.len() && key.ends_with(suffix) {
             key.truncate(key.len() - suffix.len());
-            return Some(false);
+            return Some(Speed::Standard);
         }
     }
     None
 }
 
-/// 表内 `key-fast` 条目。
-fn fast_of<'a>(table: &'a PricingTable, key: &str) -> Option<(&'a str, &'a ModelPrice)> {
-    get(table, &format!("{key}{FAST_SUFFIX}"))
+/// Extract an explicitly reported speed while keeping effort and snapshot text in the base name.
+pub(crate) fn reported_codex_speed(raw: &str) -> Option<(String, &'static str)> {
+    let mut key = raw.to_ascii_lowercase();
+    if !key.starts_with("gpt-") || (!key.contains(FAST_SUFFIX) && !key.contains(ULTRAFAST_SUFFIX)) {
+        return None;
+    }
+    let mut keep = Vec::new();
+    let mut speed = Speed::Standard;
+    loop {
+        let end = key.len();
+        if let Some(modifier) = strip_one_modifier(&mut key) {
+            if modifier == Speed::Standard {
+                keep.push(&raw[key.len()..end]);
+            } else {
+                speed = speed.max(modifier);
+            }
+        } else if let Some((head, tail)) = key.rsplit_once('-') {
+            if tail.is_empty() || !tail.bytes().all(|c| c.is_ascii_digit()) {
+                break;
+            }
+            let pos = head.len();
+            keep.push(&raw[pos..end]);
+            key.truncate(pos);
+        } else {
+            break;
+        }
+    }
+    let name = speed.suffix().strip_prefix('-')?;
+    let mut base = raw[..key.len()].to_owned();
+    for part in keep.into_iter().rev() {
+        base.push_str(part);
+    }
+    Some((base, name))
 }
 
-/// Fast 感知的查表：带 Fast 标记时先按 `candidate-fast` 的等价写法直接查（覆盖 grok-4.1-fast 这类
-/// 只收录了带 fast 名字的独立模型），再解析基础模型的规范键 K 并优先取表内的 `K-fast`；
-/// 表内没有 Fast 条目时回退到 K，按标准价折算（展示层会保留 -fast 名字并把 priced_as 标为 K，
-/// 让这种低估可见）。不带 Fast 标记时等同于普通查表。
-fn lookup<'a>(table: &'a PricingTable, candidate: &str, fast: bool) -> Option<(&'a str, &'a ModelPrice)> {
-    if fast {
-        if let Some(hit) = get_normalized(table, &format!("{candidate}{FAST_SUFFIX}")) {
+fn price_for_speed<'a>(
+    table: &'a PricingTable,
+    base: (&'a str, &'a ModelPrice),
+    speed: Speed,
+) -> Option<(&'a str, &'a ModelPrice)> {
+    match speed {
+        Speed::Standard => Some(base),
+        Speed::Fast => get(table, &format!("{}{FAST_SUFFIX}", base.0)).or(Some(base)),
+        Speed::Ultrafast => get(table, &format!("{}{ULTRAFAST_SUFFIX}", base.0)),
+    }
+}
+
+/// 先查带档位的原名，再从基础模型的规范名查档位。Fast 保留标准价兜底，Ultrafast 要求独立价。
+fn lookup<'a>(
+    table: &'a PricingTable,
+    candidate: &str,
+    speed: Speed,
+) -> Option<(&'a str, &'a ModelPrice)> {
+    if speed != Speed::Standard {
+        if let Some(hit) = get_normalized(table, &format!("{candidate}{}", speed.suffix())) {
             return Some(hit);
         }
     }
-    let (k, price) = get_normalized(table, candidate)?;
-    if fast {
-        if let Some(hit) = fast_of(table, k) {
-            return Some(hit);
-        }
-    }
-    Some((k, price))
+    price_for_speed(table, get_normalized(table, candidate)?, speed)
 }
 
 /// 兼容旧展示名 qwen3.8：未收录时，qwen3.8-max 的 -max 曾被当成 effort 剥离。
 /// 别名只匹配完整上报名或剥除修饰后的名字，不参与逐段去尾，避免把未知子型号套成 Max。
-fn lookup_reported<'a>(table: &'a PricingTable, candidate: &str, fast: bool) -> Option<(&'a str, &'a ModelPrice)> {
-    lookup(table, candidate, fast).or_else(|| {
+fn lookup_reported<'a>(
+    table: &'a PricingTable,
+    candidate: &str,
+    speed: Speed,
+) -> Option<(&'a str, &'a ModelPrice)> {
+    lookup(table, candidate, speed).or_else(|| {
         let dotted = dotted_alias(candidate);
         match dotted.as_deref().unwrap_or(candidate) {
-            "qwen3.8" => lookup(table, "qwen3.8-max", fast),
+            "qwen3.8" => lookup(table, "qwen3.8-max", speed),
             _ => None,
         }
     })
 }
 
-/// 单个候选名的匹配流程：精确匹配（含等价写法归一）-> 逐个剥掉 Fast 标记 / 思考 / 努力度后缀，
-/// 每剥一层查一次表 -> 逐段去尾 -> 前缀匹配兜底。去尾与兜底均带版本截断防护，
-/// 避免 5.1 / 5-1 这类小版本被按 5 计价；全程带着 Fast 标记，命中基础键后优先取其 Fast 条目。
+/// 精确匹配后依次剥除修饰、逐段去尾和匹配前缀。版本截断防护与已识别的档位贯穿整个过程。
 fn resolve_one<'a>(table: &'a PricingTable, key: &str) -> Option<(&'a str, &'a ModelPrice)> {
-    if let Some(hit) = lookup_reported(table, key, false) {
+    if let Some(hit) = lookup_reported(table, key, Speed::Standard) {
         return Some(hit);
     }
 
     let mut base = key.to_string();
-    let mut fast = false;
-    while let Some(was_fast) = strip_one_modifier(&mut base) {
-        fast |= was_fast;
-        if let Some(hit) = lookup_reported(table, &base, fast) {
+    let mut speed = Speed::Standard;
+    while let Some(modifier) = strip_one_modifier(&mut base) {
+        speed = speed.max(modifier);
+        if let Some(hit) = lookup_reported(table, &base, speed) {
             return Some(hit);
         }
     }
@@ -231,9 +290,10 @@ fn resolve_one<'a>(table: &'a PricingTable, key: &str) -> Option<(&'a str, &'a M
     let mut segments: Vec<&str> = base.split('-').collect();
     while segments.len() > 1 {
         let removed = segments.pop().unwrap_or_default();
-        // Contributor 是独立计费档，缺少该档价格时不能回退到 Standard。
-        if removed == "contributor" {
-            return None;
+        match removed {
+            "contributor" => return None,
+            "ultrafast" => speed = Speed::Ultrafast,
+            _ => {}
         }
         let candidate = segments.join("-");
         // 版本截断防护：候选以数字结尾且刚移除的是短数字段时，截点落在 `5-1`
@@ -242,7 +302,7 @@ fn resolve_one<'a>(table: &'a PricingTable, key: &str) -> Option<(&'a str, &'a M
         if is_version_fragment(removed) && ends_with_digit(&candidate) {
             continue;
         }
-        if let Some(hit) = lookup(table, &candidate, fast) {
+        if let Some(hit) = lookup(table, &candidate, speed) {
             return Some(hit);
         }
     }
@@ -270,14 +330,7 @@ fn resolve_one<'a>(table: &'a PricingTable, key: &str) -> Option<(&'a str, &'a M
             _ => best = Some((k.as_str(), v)),
         }
     }
-    if fast {
-        if let Some((bk, _)) = best {
-            if let Some(hit) = fast_of(table, bk) {
-                return Some(hit);
-            }
-        }
-    }
-    best
+    price_for_speed(table, best?, speed)
 }
 
 fn get<'a>(table: &'a PricingTable, key: &str) -> Option<(&'a str, &'a ModelPrice)> {
@@ -327,8 +380,9 @@ fn prefer_dotted(table: &PricingTable, key: String) -> String {
 /// 这类独立计价的真实模型）原样保留；剥离分发前缀与修饰后缀途中一旦命中表键即停在该键。
 /// Fast 变体始终独立成行：命中基础键 K 后展示为 `K-fast`（表内有该条目则按 Fast 价，
 /// 没有则 resolve 回退到 K 的标准价、priced_as 显示 K），不与标准版合并。
+/// Ultrafast 变体按 `K-ultrafast` 展示，缺少独立单价时保留未定价。
 /// 日期 / 快照段（gpt-5-2025-08-07）不在剥离之列，保持独立；全程未命中的名字保留
-/// 剥离后的原样（带 Fast 标记的补回 -fast）。
+/// 剥离后的名字和档位标记。
 /// DeepSeek Flash 的各版本保留版本名，只有计价键统一为 deepseek-flash。
 pub fn display_key(table: &PricingTable, raw: &str) -> String {
     let mut key = raw.trim().to_lowercase();
@@ -338,35 +392,33 @@ pub fn display_key(table: &PricingTable, raw: &str) -> String {
     if let Some(name) = deepseek_flash_display_key(&key) {
         return name;
     }
-    if let Some((k, _)) = lookup_reported(table, &key, false) {
+    if let Some((k, _)) = lookup_reported(table, &key, Speed::Standard) {
         return prefer_dotted(table, k.to_string());
     }
     for prefix in PROVIDER_PREFIXES {
         if let Some(stripped) = key.strip_prefix(prefix) {
             if !stripped.is_empty() {
                 key = stripped.to_string();
-                if let Some((k, _)) = lookup_reported(table, &key, false) {
+                if let Some((k, _)) = lookup_reported(table, &key, Speed::Standard) {
                     return prefer_dotted(table, k.to_string());
                 }
                 break;
             }
         }
     }
-    let mut fast = false;
-    while let Some(was_fast) = strip_one_modifier(&mut key) {
-        fast |= was_fast;
-        if let Some((k, _)) = lookup_reported(table, &key, fast) {
+    let mut speed = Speed::Standard;
+    while let Some(modifier) = strip_one_modifier(&mut key) {
+        speed = speed.max(modifier);
+        if let Some((k, _)) = lookup_reported(table, &key, speed) {
             let k = prefer_dotted(table, k.to_string());
-            return if fast && !k.ends_with(FAST_SUFFIX) {
-                format!("{k}{FAST_SUFFIX}")
+            return if !k.ends_with(speed.suffix()) {
+                format!("{k}{}", speed.suffix())
             } else {
                 k
             };
         }
     }
-    if fast {
-        key.push_str(FAST_SUFFIX);
-    }
+    key.push_str(speed.suffix());
     key
 }
 

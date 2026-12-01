@@ -4,8 +4,19 @@
 
 ## Installation
 
-Download a Windows x64 installer, a Windows portable build, or the macOS Apple Silicon app from
-[GitHub Releases](https://github.com/bgluminous/my-ai-assistant/releases). Packages are unsigned.
+Download the package for your operating system from
+[GitHub Releases](https://github.com/bgluminous/my-ai-assistant/releases).
+Linux x86_64 packages use Ubuntu 22.04 as their build baseline.
+
+| Linux package | Installation |
+| --- | --- |
+| AppImage | Keep the file in a writable folder, grant execute permission with `chmod +x`, and open it on a desktop with FUSE support. |
+| deb | On Ubuntu or Debian, run `sudo apt install ./my-ai-assistant_<version>_amd64.deb`. |
+| RPM | On Fedora, run `sudo dnf install ./my-ai-assistant-<version>-1.x86_64.rpm`. |
+
+**About → Check for updates** verifies a signed update in the installed format. For deb and RPM,
+approve the desktop system authorization prompt. After a failed update, retry or open Releases.
+Windows and macOS installers do not carry an operating-system code signature.
 Windows requires [WebView2](https://developer.microsoft.com/microsoft-edge/webview2/). On macOS,
 drag the app out of the DMG into a writable Applications folder to enable in-app updates.
 
@@ -80,6 +91,10 @@ The charts break down tokens and costs by model, source, and token type.
 - **ChatGPT devices** can be selected individually, together, or alongside other sources.
   Choose **ChatGPT · All devices** to include every device. Charts and bills count a record
   collected by multiple selected devices once under **Shared across devices**.
+- ChatGPT usage distinguishes Standard, Fast and Ultrafast for each model. The first scan
+  backfills the tier from local Codex logs. A request’s sampling log supersedes its thread default
+  when it arrives. Unresolved usage is priced at the standard rate. Devices and sync servers that
+  support sampling updates can also correct the cost of previously uploaded usage.
 - **Equivalent API cost** applies model prices per million tokens. The plan multiple divides that
   cost for the selected period by the full monthly fees of known plans. Models without a price
   still contribute to the token count.
@@ -92,19 +107,34 @@ The charts break down tokens and costs by model, source, and token type.
   of long-context, time-based, and multimodal estimates, see the
   [bundled pricing table](../src-tauri/resources/pricing.default.json).
 
+### Local clients on Linux
+
+In **Settings**, use automatic detection or enter the absolute path to the desktop executable or
+AppImage. Set the CLI path separately if it is installed outside your desktop session's PATH.
+Client data follows the XDG directories and the client's own configuration.
+
+Cursor and Claude Desktop open a separate local profile for each account. On the first switch,
+sign in to the selected account in the official client, then confirm in the assistant. Cancelling
+reopens the previous profile if it was running. These desktop profiles stay on this machine.
+Codex uses its configured credential store. Unlock the desktop keyring for an import or switch
+when using Secret Service. Background login monitoring on Linux watches the file store.
+OpenCode V2 uses its own CLI to authorize the selected workspace.
+
 ## System Tray
 
-Click the tray icon to check quotas, switch accounts, or see today's usage in **Overview**.
+On Linux, choose **Account panel**, **Show main window**, or **Quit** from the tray menu.
+When the desktop has no tray host, silent autostart shows the main window and closing it exits.
+On Windows and macOS, click the tray icon to check quotas, switch accounts, or see today's usage.
 Double-click to reopen the main window. Closing the main window leaves scheduled refresh running.
 Choose **Quit** from the tray menu to exit.
 
 ## Configuration and Data
 
 - **Local storage.** Data lives in `%USERPROFILE%\.xilore\myaiassistant\` on Windows and
-  `~/.xilore/myaiassistant/` on macOS. `settings.json` holds accounts and settings. Cursor and
-  Claude tokens are plain text. The app encrypts ChatGPT's full Auth and independent OpenCode
-  credentials with an embedded key. Protect this directory, account exports, and backups as you
-  would your login credentials.
+  `~/.xilore/myaiassistant/` on Linux and macOS. `settings.json` holds accounts and settings.
+  Cursor and Claude tokens are plain text. The app encrypts ChatGPT's full Auth and independent
+  OpenCode credentials with an embedded key. Protect this directory, account exports, and backups
+  as you would your login credentials.
 - **Backups.** Export a full backup from Settings with an optional password. Restoring merges
   accounts by identity and applies the backed-up settings. Deleting a Cursor account keeps its
   statistics by default. Full backups include those records and OpenCode archives. Refresh active
@@ -130,6 +160,13 @@ Choose **Quit** from the tray menu to exit.
 The frontend lives in `src/` and the Tauri 2 Rust backend in `src-tauri/`.
 To run from source, install Node.js 20.19+ and Rust. On Windows, install Visual Studio Build Tools
 with **Desktop development with C++** and the Windows SDK. On macOS, run `xcode-select --install`.
+
+For a Linux x86_64 build on Ubuntu 22.04, install the desktop and bundling dependencies first.
+
+```bash
+sudo apt install build-essential pkg-config libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
+  librsvg2-dev libdbus-1-dev libssl-dev libxdo-dev patchelf file rpm xdg-utils
+```
 
 ```bash
 npm install

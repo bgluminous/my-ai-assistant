@@ -236,15 +236,33 @@ pub fn load() {
 fn save_to_disk(data: &Settings) -> Result<(), String> {
     let path = file_path()?;
     if let Some(parent) = path.parent() {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent).map_err(|e| e.to_string())?;
+        }
+        #[cfg(not(target_os = "linux"))]
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let text = serde_json::to_string_pretty(&persisted_form(data)).map_err(|e| e.to_string())?;
-    // 先写临时文件再原子替换：写入中途崩溃 / 被杀不会损坏原文件，
-    // 并发读取方也永远不会读到半截内容。
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
-    Ok(())
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Write;
+        let mut file = tempfile::NamedTempFile::new_in(path.parent().ok_or("home_dir_unavailable")?)
+            .map_err(|e| e.to_string())?;
+        file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+        file.as_file().sync_all().map_err(|e| e.to_string())?;
+        file.persist(path).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // 先写临时文件再原子替换，避免并发读取方读到半截内容。
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+        Ok(())
+    }
 }
 
 /// 在写锁内修改副本，写盘成功后才发布内存状态；闭包或写盘失败均保留原状态。

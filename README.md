@@ -10,7 +10,8 @@ Manage Cursor, ChatGPT, Claude, and OpenCode accounts in one desktop app. See wh
 quota left, when it resets, and how many tokens each model used. Usage data stays on your device
 by default, with optional GPT usage sync across your own machines.
 
-Available for Windows x64 (installer or portable build) and macOS Apple Silicon.
+Available for Windows x64 (installer or portable build), macOS Apple Silicon, and Linux x86_64
+(AppImage, deb, and RPM).
 [Download the app](https://github.com/bgluminous/my-ai-assistant/releases) ·
 [User guide](docs/guide.md)
 
