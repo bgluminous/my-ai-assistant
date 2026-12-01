@@ -26,7 +26,8 @@ if [ "${2:-}" = tray ]; then
 fi
 env HOME="$smoke_home" "$binary" --autostart >"$work/app.log" 2>&1 &
 app_pid=$!
-window=$(timeout 60 xdotool search --sync --onlyvisible --name '^my-ai-assistant$' | head -n 1)
+# The X11 application class stays the same across localized window titles.
+window=$(timeout 60 xdotool search --sync --onlyvisible --classname '^my-ai-assistant$' | head -n 1)
 if [ -z "$window" ]; then cat "$work/app.log" >&2; exit 1; fi
 # WM_DELETE_WINDOW exercises the real main-window close handler.
 wmctrl -ic "$(printf '0x%x' "$window")"

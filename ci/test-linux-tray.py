@@ -54,9 +54,13 @@ def wait_for(read, description, timeout=45):
 
 
 def windows():
-    lines = subprocess.check_output(["wmctrl", "-lG"], text=True).splitlines()
-    return [(line.split()[0], int(line.split()[4])) for line in lines
-            if line.endswith(" my-ai-assistant")]
+    lines = subprocess.check_output(["wmctrl", "-lGx"], text=True).splitlines()
+    matches = []
+    for line in lines:
+        wid, _, _, _, width, _, wm_class, *_ = line.split()
+        if wm_class.partition(".")[0] == "my-ai-assistant":
+            matches.append((wid, int(width)))
+    return matches
 
 
 def close(process):
@@ -101,7 +105,8 @@ def test(binary):
         main = wait_for(lambda: next((wid for wid, width in windows() if width > 900), None),
                         "main window did not open")
         subprocess.run(["wmctrl", "-ic", main], check=True)
-        wait_for(lambda: not windows(), "main window was not hidden")
+        wait_for(lambda: all(wid != main for wid, _ in windows()),
+                 "main window was not hidden")
         assert app.poll() is None, "close unexpectedly exited the app with a tray"
         click("Quit")
         assert app.wait(timeout=10) == 0

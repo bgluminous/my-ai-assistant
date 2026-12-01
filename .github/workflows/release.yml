@@ -308,10 +308,11 @@ jobs:
           test "$(dpkg-deb -f "dist/$deb" Version)" = "$VERSION"
           test "$(rpm -qp --qf '%{ARCH}:%{VERSION}' "dist/$rpm")" = "x86_64:$VERSION"
           sudo apt-get install -y "$PWD/dist/$deb"
+          # 先启动 Xvfb，让 D-Bus 激活的桌面服务继承 DISPLAY 和 XAUTHORITY。
           for binary in "/usr/bin/$APP_NAME" "$PWD/dist/${APP_NAME}_${VERSION}_amd64.AppImage"; do
-            dbus-run-session -- xvfb-run -a sh ci/smoke-linux-window.sh "$binary"
+            xvfb-run -a dbus-run-session -- sh ci/smoke-linux-window.sh "$binary"
           done
-          dbus-run-session -- xvfb-run -a sh ci/smoke-linux-window.sh "/usr/bin/$APP_NAME" tray
+          xvfb-run -a dbus-run-session -- sh ci/smoke-linux-window.sh "/usr/bin/$APP_NAME" tray
           docker run --rm -v "$PWD/dist:/packages:ro" debian:12 sh -ec \
             'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y "/packages/$1"; dpkg-query -W "$2"' \
             sh "$deb" "$APP_NAME"
