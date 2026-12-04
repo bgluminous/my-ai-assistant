@@ -234,6 +234,7 @@ pub fn load() {
 }
 
 fn save_to_disk(data: &Settings) -> Result<(), String> {
+    let _writing = crate::operations::writing_data_file();
     let path = file_path()?;
     if let Some(parent) = path.parent() {
         #[cfg(target_os = "linux")]

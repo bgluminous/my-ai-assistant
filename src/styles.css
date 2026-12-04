@@ -1603,7 +1603,8 @@ input.price-input {
 .sync-progress[hidden], .sync-progress [hidden] { display: none !important; }
 .sync-progress-line { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; font-size: 12px; }
 .sync-progress-title { color: var(--text-strong); font-weight: 600; }
-.sync-progress-counts { color: var(--muted); font-variant-numeric: tabular-nums; }
+.sync-progress-status { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.sync-progress-counts, .sync-progress-elapsed { color: var(--muted); font-variant-numeric: tabular-nums; }
 .sync-progress-percent { margin-left: auto; color: var(--accent); font-variant-numeric: tabular-nums; }
 .sync-progress-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); flex: none; }
 .sync-progress[data-state="running"] .sync-progress-dot {

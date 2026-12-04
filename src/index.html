@@ -16,6 +16,7 @@
       })();
     </script>
     <link rel="stylesheet" href="styles.css" />
+    <link rel="stylesheet" href="storage_upgrade.css" />
   </head>
   <body>
     <div class="page">
@@ -1100,6 +1101,53 @@
       </div>
     </div>
 
+    <dialog id="storage-upgrade" class="storage-dialog" closedby="none" aria-labelledby="storage-title" aria-describedby="storage-description">
+      <div class="storage-header">
+        <span class="storage-symbol" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.6">
+            <ellipse cx="12" cy="5.5" rx="7.5" ry="3"/><path d="M4.5 5.5v12c0 1.7 3.4 3 7.5 3s7.5-1.3 7.5-3v-12M4.5 11.5c0 1.7 3.4 3 7.5 3s7.5-1.3 7.5-3"/>
+          </svg>
+        </span>
+        <div>
+          <h2 id="storage-title" data-i18n="storage.title"></h2>
+          <div class="storage-message">
+            <p id="storage-description"></p>
+            <p id="storage-error" class="storage-error" role="alert" hidden></p>
+          </div>
+        </div>
+      </div>
+      <ol class="storage-steps" data-i18n-aria-label="storage.steps">
+        <li><span class="storage-step-dot" aria-hidden="true">1</span><span data-i18n="storage.stepPrepare"></span></li>
+        <li><span class="storage-step-dot" aria-hidden="true">2</span><span data-i18n="storage.stepConvert"></span></li>
+        <li><span class="storage-step-dot" aria-hidden="true">3</span><span data-i18n="storage.stepVerify"></span></li>
+        <li><span class="storage-step-dot" aria-hidden="true">4</span><span data-i18n="storage.stepDone"></span></li>
+      </ol>
+      <section class="storage-surface" aria-labelledby="storage-old-label" data-storage-panel="choice">
+        <div class="storage-line"><span id="storage-old-label" data-i18n="storage.old"></span><strong id="storage-old-size"></strong></div>
+        <div class="storage-filename">codex-usage.sqlite3</div>
+      </section>
+      <section class="storage-surface" data-storage-panel="work" hidden>
+        <div class="storage-line"><span id="storage-stage" role="status"></span><strong id="storage-percent"></strong></div>
+        <progress id="storage-progress" max="100" aria-labelledby="storage-stage"></progress>
+        <div id="storage-count" class="storage-detail"></div>
+      </section>
+      <section data-storage-panel="result" hidden>
+        <div class="storage-saving"><span id="storage-saved-label"></span><strong id="storage-saved"></strong><span id="storage-ratio"></span></div>
+        <div class="storage-comparison">
+          <div class="storage-line"><span data-i18n="storage.old"></span><b id="storage-before"></b></div>
+          <div class="storage-track"><i id="storage-before-bar"></i></div>
+          <div class="storage-line"><span data-i18n="storage.new"></span><b id="storage-after"></b></div>
+          <div class="storage-track"><i id="storage-after-bar"></i></div>
+        </div>
+        <p id="storage-zip" class="storage-detail" hidden></p>
+      </section>
+      <p id="storage-note" class="storage-note" data-i18n="storage.credentials"></p>
+      <div class="storage-actions">
+        <button id="storage-export" class="secondary" type="button" data-i18n="storage.export"></button>
+        <button id="storage-start" class="primary" type="button" data-i18n="storage.start"></button>
+        <button id="storage-finish" class="primary" type="button" data-i18n="storage.done" hidden></button>
+      </div>
+    </dialog>
     <script src="vendor/chart.umd.min.js"></script>
     <script type="module" src="bootstrap.js"></script>
     <div id="app-update-confirm" class="modal" hidden>

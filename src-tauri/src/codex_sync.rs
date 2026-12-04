@@ -15,6 +15,11 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
+#[path = "codex_sync_progress.rs"]
+mod progress;
+pub(crate) use progress::StageProgress;
+use progress::{DownloadProgress, ExchangeProgress, PageMetrics, SyncStream};
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SyncConfig {
@@ -207,6 +212,8 @@ pub struct SyncProgress {
     pub upload_total: Option<usize>,
     pub downloaded_records: usize,
     pub downloaded_pages: usize,
+    pub detail: Option<StageProgress>,
+    pub stage_started_at: i64,
     pub finished_at: Option<i64>,
 }
 
@@ -216,8 +223,16 @@ struct RoundKey {
     id: u64,
 }
 
+#[derive(Clone, Copy)]
+struct StoreStatus {
+    configured: bool,
+    pending: usize,
+    last_success: Option<i64>,
+}
+
 #[derive(Default)]
 struct Runtime {
+    running_store: Option<StoreStatus>,
     generation: u64,
     sequence: u64,
     round_id: u64,
@@ -240,6 +255,8 @@ impl Runtime {
             upload_total: None,
             downloaded_records: 0,
             downloaded_pages: 0,
+            detail: None,
+            stage_started_at: chrono::Utc::now().timestamp_millis(),
             finished_at: None,
         });
         RoundKey {
@@ -264,6 +281,11 @@ impl Runtime {
         change(p);
         let changed = *p != before;
         if changed {
+            if let (Some(store), Some(StageProgress::Upload { stream: SyncStream::Usage, done, total })) =
+                (&mut self.running_store, p.detail)
+            {
+                store.pending = total.saturating_sub(done);
+            }
             self.sequence += 1;
         }
         Ok(changed)
@@ -272,6 +294,7 @@ impl Runtime {
         self.generation += 1;
         self.sequence += 1;
         self.progress = None;
+        self.running_store = None;
     }
     fn join(&self) -> Option<RoundReceiver> {
         self.active
@@ -320,6 +343,7 @@ impl Runtime {
         }
     }
     fn record_result(&mut self, result: &Result<()>) {
+        self.running_store = None;
         self.sequence += 1;
         if let Some(p) = self.progress.as_mut() {
             p.phase = if result.is_ok() {
@@ -368,9 +392,14 @@ fn gate() -> &'static tokio::sync::Mutex<()> {
     static G: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
     G.get_or_init(|| tokio::sync::Mutex::new(()))
 }
+// Serialize configuration changes and DB writes without holding the progress mutex during I/O.
+fn configuration_gate() -> &'static Mutex<()> {
+    static G: OnceLock<Mutex<()>> = OnceLock::new();
+    G.get_or_init(|| Mutex::new(()))
+}
 fn checked<T>(generation: u64, f: impl FnOnce() -> Result<T>) -> Result<T> {
-    let r = runtime().lock().map_err(|_| "sync_lock_failed")?;
-    if r.generation != generation {
+    let _guard = configuration_gate().lock().map_err(|_| "sync_lock_failed")?;
+    if runtime().lock().map_err(|_| "sync_lock_failed")?.generation != generation {
         return Err("sync_cancelled".into());
     }
     f()
@@ -379,7 +408,7 @@ pub fn notify_changed(app: &AppHandle, reason: &str) {
     let _ = app.emit("codex-usage-changed", serde_json::json!({"reason":reason}));
 }
 pub fn update_configuration<T>(update: impl FnOnce() -> Result<T>) -> Result<T> {
-    // 配置写入与响应落库共用短锁，包括备份导入，消除更新配置到作废旧请求之间的窗口。
+    let _guard = configuration_gate().lock().map_err(|_| "sync_lock_failed")?;
     let mut r = runtime().lock().map_err(|_| "sync_lock_failed")?;
     let result = update();
     // settings::mutate 写盘失败时内存可能已变化，因此错误分支也必须作废旧请求。
@@ -416,13 +445,12 @@ pub fn codex_usage_sync_status() -> Result<SyncStatus> {
     status_snapshot()
 }
 fn status_snapshot() -> Result<SyncStatus> {
-    // 与配置更新、写盘统一按 runtime → settings/store 的顺序取锁。
     let r = runtime().lock().map_err(|_| "sync_lock_failed")?;
-    let cfg = current()?;
-    let profile = cfg.profile()?;
-    let (pending, last) =
-        store::with_store(|s| Ok((s.pending_count(&profile)?, s.success(&profile)?)))?;
-    let state = if !cfg.configured() {
+    let store = match r.running_store {
+        Some(snapshot) => snapshot,
+        None => read_store_status(&current()?)?,
+    };
+    let state = if !store.configured {
         "disabled"
     } else if r.join().is_some() && r.progress.as_ref().is_none_or(|p| p.finished_at.is_none()) {
         "running"
@@ -436,12 +464,23 @@ fn status_snapshot() -> Result<SyncStatus> {
     Ok(SyncStatus {
         sequence: r.sequence,
         state: state.into(),
-        last_success_at: last,
-        pending_records: pending,
+        last_success_at: store.last_success,
+        pending_records: store.pending,
         error: r.error.clone(),
         progress: r.progress.clone(),
     })
 }
+fn read_store_status(cfg: &SyncConfig) -> Result<StoreStatus> {
+    let profile = cfg.profile()?;
+    store::with_store(|s| {
+        Ok(StoreStatus {
+            configured: cfg.configured(),
+            pending: s.pending_count(&profile)?,
+            last_success: s.success(&profile)?,
+        })
+    })
+}
+
 fn emit_status(app: &AppHandle) {
     // 构造快照之后已释放所有锁；进度通知不触发统计缓存失效。
     if let Ok(snapshot) = status_snapshot() {
@@ -471,7 +510,7 @@ pub fn codex_usage_sync_get() -> Result<ConfigView> {
 pub fn codex_usage_sync_set(app: AppHandle, config: ConfigInput) -> Result<ConfigView> {
     let _operation = crate::operations::begin()?;
     let next = config_from(config, &current()?)?;
-    // 与响应落库共用短锁：设置一变，旧请求不能继续确认或写入任何空间。
+    // 配置变更与响应落库互斥，旧请求不能继续确认或写入新空间。
     update_configuration(|| {
         settings::mutate(|s| {
             s.codex_usage_sync = next.clone();
@@ -547,6 +586,8 @@ pub struct Page {
     // 不解析服务端游标：中间页固定本轮上界，末页检查点供下一轮捕获新的上界。
     pub next_cursor: String,
     pub has_more: bool,
+    #[serde(skip)]
+    pub metrics: Option<PageMetrics>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -564,6 +605,8 @@ pub struct TierPage {
     pub batch: TierBatch,
     pub next_cursor: String,
     pub has_more: bool,
+    #[serde(skip)]
+    pub metrics: Option<PageMetrics>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -580,6 +623,8 @@ pub struct PerformancePage {
     pub batch: PerformanceBatch<SourcedSample>,
     pub next_cursor: String,
     pub has_more: bool,
+    #[serde(skip)]
+    pub metrics: Option<PageMetrics>,
 }
 
 // 泛型传输边界让测试替身与真实 HTTP 走同一同步状态机，无需正式服务端。
@@ -685,6 +730,12 @@ impl HttpTransport {
         &self,
         req: reqwest::RequestBuilder,
     ) -> Result<T> {
+        self.response_with_metrics(req).await.map(|(body, _)| body)
+    }
+    async fn response_with_metrics<T: serde::de::DeserializeOwned>(
+        &self,
+        req: reqwest::RequestBuilder,
+    ) -> Result<(T, Option<PageMetrics>)> {
         let mut res = req.send().await.map_err(|_| "sync_network")?;
         let status = res.status().as_u16();
         if status != 200 {
@@ -701,6 +752,7 @@ impl HttpTransport {
         if res.content_length().is_some_and(|n| n > MAX_BYTES as u64) {
             return Err("sync_response_too_large".into());
         }
+        let metrics = PageMetrics::from_headers(res.headers());
         let mut bytes = Vec::new();
         while let Some(chunk) = res.chunk().await.map_err(|_| "sync_network")? {
             if bytes.len() + chunk.len() > MAX_BYTES {
@@ -708,7 +760,8 @@ impl HttpTransport {
             }
             bytes.extend_from_slice(&chunk);
         }
-        serde_json::from_slice(&bytes).map_err(|_| "sync_protocol_invalid".into())
+        let body = serde_json::from_slice(&bytes).map_err(|_| "sync_protocol_invalid")?;
+        Ok((body, metrics))
     }
 }
 impl Transport for HttpTransport {
@@ -737,7 +790,9 @@ impl Transport for HttpTransport {
         if let Some(id) = exclude_device_id {
             req = req.query(&[("excludeDeviceId", id)]);
         }
-        self.response(req).await
+        let (mut page, metrics) = self.response_with_metrics::<Page>(req).await?;
+        page.metrics = metrics;
+        Ok(page)
     }
     async fn push_tiers(
         &self,
@@ -755,7 +810,9 @@ impl Transport for HttpTransport {
         .await
     }
     async fn tier_changes(&self, h: &Handshake, stream: TierStream, cursor: Option<&str>) -> Result<TierPage> {
-        self.response(self.stream_page(stream.endpoint(), h, cursor)).await
+        let (mut page, metrics) = self.response_with_metrics::<TierPage>(self.stream_page(stream.endpoint(), h, cursor)).await?;
+        page.metrics = metrics;
+        Ok(page)
     }
     async fn push_performance(
         &self,
@@ -778,8 +835,9 @@ impl Transport for HttpTransport {
         stream: PerformanceStream,
         cursor: Option<&str>,
     ) -> Result<PerformancePage> {
-        self.response(self.stream_page(stream.endpoint(), h, cursor))
-            .await
+        let (mut page, metrics) = self.response_with_metrics::<PerformancePage>(self.stream_page(stream.endpoint(), h, cursor)).await?;
+        page.metrics = metrics;
+        Ok(page)
     }
 
 }
@@ -795,41 +853,6 @@ pub async fn exchange<T: Transport>(
     exchange_progress(transport, profile, device, db, &mut |_| Ok(())).await
 }
 
-#[derive(Clone, Debug, PartialEq)]
-enum ExchangeProgress {
-    Connecting,
-    Uploading { uploaded: usize, total: usize },
-    Downloading { records: usize, pages: usize },
-    ServiceTiers,
-    ModelPerformance,
-    Recovering,
-}
-impl SyncProgress {
-    fn exchange(&mut self, event: ExchangeProgress) {
-        match event {
-            ExchangeProgress::Connecting => self.phase = SyncPhase::Connecting,
-            ExchangeProgress::ServiceTiers => self.phase = SyncPhase::ServiceTiers,
-            ExchangeProgress::ModelPerformance => self.phase = SyncPhase::ModelPerformance,
-            ExchangeProgress::Uploading { uploaded, total } => {
-                self.phase = SyncPhase::Uploading;
-                self.uploaded_records = uploaded;
-                self.upload_total = Some(total);
-            }
-            ExchangeProgress::Downloading { records, pages } => {
-                self.phase = SyncPhase::Downloading;
-                self.downloaded_records = records;
-                self.downloaded_pages = pages;
-            }
-            ExchangeProgress::Recovering => {
-                self.phase = SyncPhase::Recovering;
-                self.uploaded_records = 0;
-                self.upload_total = None;
-                self.downloaded_records = 0;
-                self.downloaded_pages = 0;
-            }
-        }
-    }
-}
 async fn exchange_progress<T: Transport>(
     transport: &T,
     profile: &str,
@@ -939,16 +962,17 @@ async fn exchange_progress<T: Transport>(
     )
     .await?;
     if h.capabilities.iter().any(|c| c == SERVICE_TIERS) {
-        progress(ExchangeProgress::ServiceTiers)?;
-        exchange_tiers(transport, &h, TierStream::Legacy, &device.device_id, &mut db).await?;
+        exchange_tiers(transport, &h, TierStream::Legacy, &device.device_id, &mut db, progress)
+            .await?;
         if h.capabilities.iter().any(|c| c == SERVICE_TIER_SAMPLES) {
-            exchange_tiers(transport, &h, TierStream::Sampling, &device.device_id, &mut db).await?;
+            exchange_tiers(transport, &h, TierStream::Sampling, &device.device_id, &mut db, progress)
+                .await?;
         }
     }
     for stream in PerformanceStream::ALL {
         if h.capabilities.iter().any(|c| c == stream.capability()) {
-            progress(ExchangeProgress::ModelPerformance)?;
-            exchange_performance(transport, &h, stream, &device.device_id, &mut db).await?;
+            exchange_performance(transport, &h, stream, &device.device_id, &mut db, progress)
+                .await?;
         }
     }
     let _ = profile; // 空间只由上层的固定 DB 回调选择，服务端不能控制本地存储命名空间。
@@ -964,6 +988,7 @@ async fn exchange_tiers<T: Transport>(
     stream: TierStream,
     device: &str,
     db: &mut impl FnMut(DbAction) -> Result<DbReply>,
+    progress: &mut impl FnMut(ExchangeProgress) -> Result<()>,
 ) -> Result<()> {
     let check = |batch: &TierBatch| {
         if batch.space_id == h.space_id && batch.epoch == h.epoch {
@@ -972,10 +997,18 @@ async fn exchange_tiers<T: Transport>(
             Err("sync_reset_required".to_string())
         }
     };
+    let mut uploaded = 0;
+    let channel = SyncStream::from(stream);
     loop {
-        let DbReply::Tiers(mut sent) = db(DbAction::PendingTiers(stream))? else {
+        let DbReply::Tiers(mut sent, pending) = db(DbAction::PendingTiers(stream))? else {
             return Err("sync_protocol_invalid".into());
         };
+        let total = uploaded + pending;
+        progress(ExchangeProgress::StreamUpload {
+            stream: channel,
+            done: uploaded,
+            total,
+        })?;
         if sent.is_empty() {
             break;
         }
@@ -986,8 +1019,20 @@ async fn exchange_tiers<T: Transport>(
         if sent != ack.tiers {
             return Err("sync_protocol_invalid".into());
         }
+        let count = sent.len();
         db(DbAction::AckTiers(stream, sent))?;
+        uploaded += count;
+        progress(ExchangeProgress::StreamUpload {
+            stream: channel,
+            done: uploaded,
+            total,
+        })?;
     }
+    let mut counts = DownloadProgress::default();
+    progress(ExchangeProgress::StreamDownload {
+        stream: channel,
+        counts,
+    })?;
     let DbReply::StreamCursor(mut cursor) = db(DbAction::TierCursor(stream))? else {
         return Err("sync_protocol_invalid".into());
     };
@@ -1006,8 +1051,18 @@ async fn exchange_tiers<T: Transport>(
         {
             return Err("sync_protocol_invalid".into());
         }
+        let received = page.batch.tiers.len();
         cursor = Some(page.next_cursor.clone());
-        db(DbAction::TierPage(stream, page.batch.tiers, page.next_cursor))?;
+        db(DbAction::TierPage(
+            stream,
+            page.batch.tiers,
+            page.next_cursor,
+        ))?;
+        counts.saved(received, 0, false, page.has_more, page.metrics);
+        progress(ExchangeProgress::StreamDownload {
+            stream: channel,
+            counts,
+        })?;
         if !page.has_more {
             return Ok(());
         }
@@ -1020,11 +1075,21 @@ async fn exchange_performance<T: Transport>(
     stream: PerformanceStream,
     device: &str,
     db: &mut impl FnMut(DbAction) -> Result<DbReply>,
+    progress: &mut impl FnMut(ExchangeProgress) -> Result<()>,
 ) -> Result<()> {
+    let mut uploaded = 0;
+    let channel = SyncStream::from(stream);
     loop {
-        let DbReply::Performance(mut sent) = db(DbAction::PendingPerformance(stream))? else {
+        let DbReply::Performance(mut sent, pending) = db(DbAction::PendingPerformance(stream))?
+        else {
             return Err("sync_protocol_invalid".into());
         };
+        let total = uploaded + pending;
+        progress(ExchangeProgress::StreamUpload {
+            stream: channel,
+            done: uploaded,
+            total,
+        })?;
         if sent.is_empty() {
             break;
         }
@@ -1037,14 +1102,28 @@ async fn exchange_performance<T: Transport>(
         if sent != ack.samples {
             return Err("sync_protocol_invalid".into());
         }
+        let count = sent.len();
         db(DbAction::AckPerformance(stream, sent))?;
+        uploaded += count;
+        progress(ExchangeProgress::StreamUpload {
+            stream: channel,
+            done: uploaded,
+            total,
+        })?;
     }
+    let mut counts = DownloadProgress::default();
+    progress(ExchangeProgress::StreamDownload {
+        stream: channel,
+        counts,
+    })?;
     let DbReply::StreamCursor(mut cursor) = db(DbAction::PerformanceCursor(stream))? else {
         return Err("sync_protocol_invalid".into());
     };
     let mut seen: std::collections::HashSet<_> = cursor.iter().cloned().collect();
     loop {
-        let page = transport.performance_changes(h, stream, cursor.as_deref()).await?;
+        let page = transport
+            .performance_changes(h, stream, cursor.as_deref())
+            .await?;
         if page.batch.space_id != h.space_id || page.batch.epoch != h.epoch {
             return Err("sync_reset_required".into());
         }
@@ -1056,12 +1135,18 @@ async fn exchange_performance<T: Transport>(
         {
             return Err("sync_protocol_invalid".into());
         }
+        let received = page.batch.samples.len();
         cursor = Some(page.next_cursor.clone());
         db(DbAction::PerformancePage(
             stream,
             page.batch.samples,
             page.next_cursor,
         ))?;
+        counts.saved(received, 0, false, page.has_more, page.metrics);
+        progress(ExchangeProgress::StreamDownload {
+            stream: channel,
+            counts,
+        })?;
         if !page.has_more {
             return Ok(());
         }
@@ -1078,9 +1163,11 @@ async fn download_pages<T: Transport>(
     progress: &mut impl FnMut(ExchangeProgress) -> Result<()>,
     downloaded: &mut (usize, usize),
 ) -> Result<()> {
+    let mut counts = DownloadProgress::default();
     progress(ExchangeProgress::Downloading {
         records: downloaded.0,
         pages: downloaded.1,
+        counts,
     })?;
     let DbReply::DownloadState { mut cursor, .. } = db(DbAction::DownloadState)? else {
         return Err("sync_protocol_invalid".into());
@@ -1111,15 +1198,19 @@ async fn download_pages<T: Transport>(
         cursor = Some(page.next_cursor.clone());
         let more = page.has_more;
         let count = page.records.len();
+        let devices = page.devices.len();
+        let metrics = page.metrics;
         db(DbAction::Page(
             page,
             exclude_device_id.is_some() || (can_filter && !more),
         ))?;
+        counts.saved(count, devices, exclude_device_id.is_some(), more, metrics);
         downloaded.0 += count;
         downloaded.1 += 1;
         progress(ExchangeProgress::Downloading {
             records: downloaded.0,
             pages: downloaded.1,
+            counts,
         })?;
         if !more {
             break;
@@ -1148,8 +1239,8 @@ async fn exchange_recovery_progress<T: Transport>(
     let result =
         exchange_progress(transport, profile, device.clone(), &mut db, &mut progress).await;
     if result.as_ref().err().map(String::as_str) == Some("sync_reset_required") {
-        db(DbAction::Reset)?;
         progress(ExchangeProgress::Recovering)?;
+        db(DbAction::Reset)?;
         return exchange_progress(transport, profile, device, db, &mut progress).await;
     }
     result
@@ -1176,8 +1267,8 @@ pub enum DbAction {
 pub enum DbReply {
     Done,
     Pending(Vec<WireRecord>),
-    Tiers(Vec<TierFact>),
-    Performance(Vec<Sample>),
+    Tiers(Vec<TierFact>, usize),
+    Performance(Vec<Sample>, usize),
     StreamCursor(Option<String>),
     Count(usize),
     DownloadState {
@@ -1209,14 +1300,28 @@ pub fn apply_action(s: &mut store::Store, profile: &str, action: DbAction) -> Re
             )?;
         }
         DbAction::PendingPerformance(stream) => {
-            return Ok(DbReply::Performance(s.pending_performance(stream, profile)?))
+            let batch = s.pending_performance(stream, profile)?;
+            let pending = if batch.len() == MAX_RECORDS {
+                s.pending_performance_count(stream, profile)?
+            } else {
+                batch.len()
+            };
+            return Ok(DbReply::Performance(batch, pending));
         }
         DbAction::AckPerformance(stream, samples) => s.acknowledge_performance(stream, profile, &samples)?,
         DbAction::PerformanceCursor(stream) => {
             return Ok(DbReply::StreamCursor(s.performance_cursor(stream, profile)?))
         }
         DbAction::PerformancePage(stream, samples, cursor) => s.apply_performance(stream, profile, &samples, &cursor)?,
-        DbAction::PendingTiers(stream) => return Ok(DbReply::Tiers(s.pending_tiers(profile, stream)?)),
+        DbAction::PendingTiers(stream) => {
+            let batch = s.pending_tiers(profile, stream)?;
+            let pending = if batch.len() == MAX_RECORDS {
+                s.pending_tier_count(profile, stream)?
+            } else {
+                batch.len()
+            };
+            return Ok(DbReply::Tiers(batch, pending));
+        }
         DbAction::AckTiers(stream, facts) => s.acknowledge_tiers(profile, stream, &facts)?,
         DbAction::TierCursor(stream) => return Ok(DbReply::StreamCursor(s.tier_cursor(profile, stream)?)),
         DbAction::TierPage(stream, facts, cursor) => s.apply_tiers(profile, stream, &facts, &cursor)?,
@@ -1245,16 +1350,17 @@ async fn synchronize(app: &AppHandle, trigger: SyncTrigger) -> Result<()> {
         } else {
             let cfg = current()?;
             let interval = settings::read(|s| s.interval_minutes)?;
-            let last = store::with_store(|s| s.success(&cfg.profile()?))?;
+            let store = read_store_status(&cfg)?;
             if !r.should_sync(
                 trigger,
                 interval,
-                last,
+                store.last_success,
                 chrono::Utc::now().timestamp_millis(),
             ) {
                 return Ok(());
             }
             let key = r.begin_progress();
+            r.running_store = Some(store);
             let app = app.clone();
             let finished_app = app.clone();
             r.start(
@@ -1303,24 +1409,80 @@ async fn synchronize(app: &AppHandle, trigger: SyncTrigger) -> Result<()> {
     emit_status(app);
     wait_for_round(done).await
 }
+fn local_reporter(
+    app: &AppHandle,
+    key: RoundKey,
+    phase: SyncPhase,
+) -> impl FnMut(StageProgress) + '_ {
+    let mut last: Option<(StageProgress, Instant)> = None;
+    move |detail| {
+        let now = Instant::now();
+        let complete = matches!(detail, StageProgress::Files { done, total } | StageProgress::Feedback { done, total } if done == total);
+        if !complete
+            && last.is_some_and(|(prior, at)| {
+                prior.same_activity(detail) && now.duration_since(at) < Duration::from_millis(200)
+            })
+        {
+            return;
+        }
+        last = Some((detail, now));
+        let _ = report_progress(app, key, |p| p.stage(phase, Some(detail)));
+    }
+}
+
 async fn sync_round(app: &AppHandle, cfg: &SyncConfig, key: RoundKey) -> Result<()> {
-    report_progress(app, key, |p| p.phase = SyncPhase::Scanning)?;
+    report_progress(app, key, |p| {
+        p.stage(
+            SyncPhase::Scanning,
+            Some(StageProgress::Discovering { done: 0 }),
+        )
+    })?;
     let home = cfg.source_home.clone();
-    let (files, _) =
-        tauri::async_runtime::spawn_blocking(move || codex::collect_sessions(Some(home)))
-            .await
-            .map_err(|_| "sync_scan_failed")?;
-    report_progress(app, key, |p| p.phase = SyncPhase::Storing)?;
-    checked(key.generation, || store::with_store(|s| s.ingest(files)))?;
+    let scan_app = app.clone();
+    let (files, _) = tauri::async_runtime::spawn_blocking(move || {
+        codex::collect_sessions_with_progress(
+            Some(home),
+            local_reporter(&scan_app, key, SyncPhase::Scanning),
+        )
+    })
+    .await
+    .map_err(|_| "sync_scan_failed")?;
+    let total = files.len();
+    report_progress(app, key, |p| {
+        p.stage(
+            SyncPhase::Storing,
+            Some(StageProgress::Files { done: 0, total }),
+        )
+    })?;
+    let write_app = app.clone();
+    let profile = cfg.profile()?;
+    let write_profile = profile.clone();
+    let pending = tauri::async_runtime::spawn_blocking(move || {
+        checked(key.generation, || {
+            store::with_store(|s| {
+                s.ingest_with_progress(files, local_reporter(&write_app, key, SyncPhase::Storing))?;
+                s.pending_count(&write_profile)
+            })
+        })
+    })
+    .await
+    .map_err(|_| "sync_task_failed")??;
     // 本机数据落库即通知图表，不让后续网络交换阻塞本地统计展示。
     checked(key.generation, || {
+        {
+            let mut r = runtime().lock().map_err(|_| "sync_lock_failed")?;
+            if let Some(store) = &mut r.running_store {
+                store.pending = pending;
+                r.sequence += 1;
+            }
+        }
         notify_changed(app, "local");
         Ok(())
     })?;
     if !cfg.configured() {
         return Ok(());
     }
-    let profile = cfg.profile()?;
+    report_progress(app, key, |p| p.stage(SyncPhase::Connecting, None))?;
     let transport = HttpTransport::new(&cfg)?;
     let own = device(&cfg)?;
     exchange_recovery_progress(
@@ -1336,6 +1498,7 @@ async fn sync_round(app: &AppHandle, cfg: &SyncConfig, key: RoundKey) -> Result<
     )
     .await
 }
+
 #[tauri::command]
 pub async fn codex_usage_sync_now(
     app: AppHandle,
@@ -1459,6 +1622,7 @@ pub fn codex_usage_devices() -> Result<Vec<DeviceView>> {
 pub fn codex_usage_cache_clear(app: AppHandle, device_id: String) -> Result<usize> {
     let _operation = crate::operations::begin()?;
     let n = {
+        let _guard = configuration_gate().lock().map_err(|_| "sync_lock_failed")?;
         let mut r = runtime().lock().map_err(|_| "sync_lock_failed")?;
         let cfg = current()?;
         let n = store::with_store(|s| s.clear_device(&cfg.profile()?, &device_id))?;

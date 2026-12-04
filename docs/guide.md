@@ -143,6 +143,13 @@ Choose **Quit** from the tray menu to exit.
   Cursor and Claude tokens are plain text. The app encrypts ChatGPT's full Auth and independent
   OpenCode credentials with an embedded key. Protect this directory, account exports, and backups
   as you would your login credentials.
+- **GPT usage database upgrade.** Devices with an existing database must complete the storage
+  upgrade before using the new version. After a silent launch, open the main window or click
+  the tray icon to see the wizard. It shows the previous size, new size, and space saved.
+  “Save history and optimize” saves the entire pre-upgrade data folder in a standard ZIP
+  containing account credentials. To roll back, quit the app, set the current folder aside,
+  extract the ZIP into the original data folder, and open it with the older version.
+  The restored data reflects the time of export.
 - **Backups.** Export a full backup from Settings with an optional password. Restoring merges
   accounts by identity and applies the backed-up settings. Deleting a Cursor account keeps its
   statistics by default. Full backups include those records and OpenCode archives. Refresh active
@@ -154,6 +161,11 @@ Choose **Quit** from the tray menu to exit.
   Compatible peers also sync first-token and final text timings. Servers supporting model output
   speed receive each response’s output token count and estimated generation time. Use **Copy
   prompt** on the same page for instructions to host a compatible server.
+
+  - Usage, sync settings and the tray show the current stage. Uploads count confirmed items.
+    Downloads update after each saved page. Compatible servers also report the percentage
+    for this pass. When filtering local usage, processed changes include skipped records.
+    The downloaded count covers records received and excludes device updates.
 
   - If the sync account is disabled, automatic sync pauses. After the administrator re-enables the
     account, select **Refresh** on the **Usage** page to resume syncing.

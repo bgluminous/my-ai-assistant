@@ -40,6 +40,7 @@ impl TierStream {
     }
 }
 
+#[cfg(test)]
 pub(super) fn init(db: &Connection) -> Result<()> {
     for stream in TierStream::ALL {
         let (local, remote, acks) = stream.tables();
@@ -71,7 +72,7 @@ pub(super) fn archive(db: &Connection, id: &str, observed: ObservedTiers) -> Res
     Ok(())
 }
 
-fn rewind(db: &Connection, profile: &str) -> Result<()> {
+pub(super) fn rewind(db: &Connection, profile: &str) -> Result<()> {
     for stream in TierStream::ALL {
         db.execute(
             "DELETE FROM meta WHERE key=?1",
@@ -122,6 +123,9 @@ pub(super) fn clear_device(db: &Connection, profile: &str, own: bool) -> Result<
 
 impl Store {
     pub fn tiers(&self, profile: &str) -> Result<HashMap<String, ObservedTiers>> {
+        if self.compact {
+            return self.compact_tiers(profile);
+        }
         let mut stmt = self
             .db
             .prepare(
@@ -135,7 +139,7 @@ impl Store {
         let mut tiers = HashMap::<String, ObservedTiers>::new();
         while let Some(row) = rows.next().map_err(db_err)? {
             let id = row.get::<_, String>(0).map_err(db_err)?;
-            let tier = Tier::parse(&row.get::<_, String>(1).map_err(db_err)?);
+            let tier = Tier::parse(row.get_ref(1).map_err(db_err)?.as_str().map_err(|_| "sync_invalid_record")?);
             let sampled: bool = row.get(2).map_err(db_err)?;
             if sampled || tier != Tier::Unknown {
                 tiers
@@ -147,16 +151,82 @@ impl Store {
         Ok(tiers)
     }
 
-    pub fn pending_tiers(&self, profile: &str, stream: TierStream) -> Result<Vec<TierFact>> {
+    fn compact_tiers(&self, profile: &str) -> Result<HashMap<String, ObservedTiers>> {
+        let mut stmt=self.db.prepare("WITH facts(wire,tier,sampled) AS (
+            SELECT wire,tier,0 FROM compact_local_tiers UNION ALL
+            SELECT wire,tier,0 FROM compact_remote_tiers WHERE profile=(SELECT pk FROM profile_key WHERE token=?1) UNION ALL
+            SELECT wire,tier,1 FROM compact_local_tier_samples UNION ALL
+            SELECT wire,tier,1 FROM compact_remote_tier_samples WHERE profile=(SELECT pk FROM profile_key WHERE token=?1)
+        ) SELECT wire,tier,sampled FROM facts ORDER BY wire").map_err(db_err)?;
+        let mut rows = stmt.query([profile]).map_err(db_err)?;
+        let mut result = HashMap::new();
+        let mut group: Option<([u8; 32], ObservedTiers)> = None;
+        while let Some(row) = rows.next().map_err(db_err)? {
+            let tier = Tier::parse(
+                row.get_ref(1)
+                    .map_err(db_err)?
+                    .as_str()
+                    .map_err(|_| "sync_invalid_record")?,
+            );
+            let sampled: bool = row.get(2).map_err(db_err)?;
+            if tier == Tier::Unknown && !sampled {
+                continue;
+            }
+            let wire: [u8; 32] = row.get(0).map_err(db_err)?;
+            if let Some((last, facts)) = &mut group {
+                if *last == wire {
+                    facts.merge(ObservedTiers::new(tier, sampled));
+                    continue;
+                }
+                result.insert(super::compact::wire_text(last), *facts);
+            }
+            group = Some((wire, ObservedTiers::new(tier, sampled)));
+        }
+        if let Some((wire, facts)) = group {
+            result.insert(super::compact::wire_text(&wire), facts);
+        }
+        Ok(result)
+    }
+
+    fn pending_tier_source(&self, stream: TierStream) -> String {
         let (local, _, acks) = stream.tables();
-        let mut stmt = self.db.prepare(&format!("SELECT l.id,l.tier FROM {local} l
-            JOIN acks u ON u.profile=?1 AND u.id=l.id
-            WHERE (l.tier <> 'unknown' OR ?3)
-            AND NOT EXISTS (SELECT 1 FROM {acks} a WHERE a.profile=?1 AND a.id=l.id AND a.tier=l.tier)
-            ORDER BY l.id,l.tier LIMIT ?2")).map_err(db_err)?;
+        if self.compact {
+            return format!("FROM compact_{local} l JOIN usage_record r ON r.wire=l.wire
+                JOIN usage_ack u ON u.profile=(SELECT pk FROM profile_key WHERE token=?1)
+                AND u.record=r.pk WHERE (l.tier<>'unknown' OR ?2) AND NOT EXISTS
+                (SELECT 1 FROM compact_{acks} a WHERE a.profile=u.profile AND a.wire=l.wire AND a.tier=l.tier)");
+        }
+        format!("FROM {local} l JOIN acks u ON u.profile=?1 AND u.id=l.id
+            WHERE (l.tier <> 'unknown' OR ?2)
+            AND NOT EXISTS (SELECT 1 FROM {acks} a WHERE a.profile=?1 AND a.id=l.id AND a.tier=l.tier)")
+    }
+
+    pub fn pending_tier_count(&self, profile: &str, stream: TierStream) -> Result<usize> {
+        let sql = format!("SELECT count(*) {}", self.pending_tier_source(stream));
+        self.db
+            .query_row(
+                &sql,
+                params![profile, stream == TierStream::Sampling],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|count| count as usize)
+            .map_err(db_err)
+    }
+
+    pub fn pending_tiers(&self, profile: &str, stream: TierStream) -> Result<Vec<TierFact>> {
+        let (id, order) = if self.compact {
+            ("lower(hex(l.wire))", "l.wire")
+        } else {
+            ("l.id", "l.id")
+        };
+        let sql = format!(
+            "SELECT {id},l.tier {} ORDER BY {order},l.tier LIMIT ?3",
+            self.pending_tier_source(stream)
+        );
+        let mut stmt = self.db.prepare(&sql).map_err(db_err)?;
         let rows = stmt
             .query_map(
-                params![profile, MAX_RECORDS as i64, stream == TierStream::Sampling],
+                params![profile, stream == TierStream::Sampling, MAX_RECORDS as i64],
                 |r| {
                     Ok(TierFact {
                         record_id: r.get(0)?,

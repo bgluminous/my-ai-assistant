@@ -190,18 +190,28 @@ fn feedback_tag(body: &str) -> Option<(&str, Option<Tier>)> {
 
 // The file cache covers JSONL only. Read the relevant threads again so a late SQLite tag can
 // enrich a cached file. Never open a user database in create/write mode.
-pub(super) fn apply_feedback(
-    root: &Path,
-    files: &mut [(String, ParsedFile)],
-) -> rusqlite::Result<()> {
-    let threads: HashSet<_> = files
+pub(super) fn feedback_threads(files: &[(String, ParsedFile)]) -> Vec<String> {
+    files
         .iter()
         .flat_map(|(_, file)| {
-            file.rows.iter().map(|row| &row.attribution)
+            file.rows
+                .iter()
+                .map(|row| &row.attribution)
                 .chain(file.performance.iter().map(|sample| &sample.attribution))
         })
         .filter_map(|a| a.turn.as_ref().map(|t| t.0.as_str()))
-        .collect();
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+pub(super) fn apply_feedback(
+    root: &Path,
+    files: &mut [(String, ParsedFile)],
+    threads: Vec<String>,
+    mut checked_thread: impl FnMut(),
+) -> rusqlite::Result<()> {
     if threads.is_empty() {
         return Ok(());
     }
@@ -214,7 +224,7 @@ pub(super) fn apply_feedback(
     )?;
     let mut tags = HashMap::<_, ObservedTiers>::new();
     for thread in threads {
-        let mut rows = stmt.query([thread])?;
+        let mut rows = stmt.query([&thread])?;
         while let Some(row) = rows.next()? {
             let value = row.get_ref(0)?;
             if let Some((turn, tier)) = value.as_str().ok().and_then(feedback_tag) {
@@ -223,6 +233,7 @@ pub(super) fn apply_feedback(
                     .merge(ObservedTiers::new(tier.unwrap_or(Tier::Unknown), true));
             }
         }
+        checked_thread();
     }
     for (_, file) in files {
         let attributions = file.rows.iter_mut().map(|row| &mut row.attribution)

@@ -20,6 +20,7 @@ impl Stream {
         format!("{}-cursor:{profile}", self.endpoint())
     }
 }
+#[cfg(test)]
 pub(super) fn init(db: &Connection) -> Result<()> {
     for stream in Stream::ALL {
         db.execute_batch(&stream.sql("CREATE TABLE IF NOT EXISTS local_{stream}(body TEXT PRIMARY KEY, at INTEGER NOT NULL, sample_id TEXT NOT NULL);
@@ -76,7 +77,7 @@ pub(super) fn reset(db: &Connection, profile: &str) -> Result<()> {
     }
     Ok(())
 }
-fn rewind(db: &Connection, profile: &str, stream: Stream) -> Result<()> {
+pub(super) fn rewind(db: &Connection, profile: &str, stream: Stream) -> Result<()> {
     db.execute(
         "DELETE FROM meta WHERE key=?1",
         [stream.cursor_key(profile)],
@@ -109,10 +110,27 @@ pub(super) fn clear_device(db: &Connection, profile: &str, device: &str, own: bo
     Ok(())
 }
 
+const PENDING: &str = "FROM local_{stream} l WHERE NOT EXISTS
+    (SELECT 1 FROM {stream}_acks a WHERE a.profile=?1 AND a.body=l.body)";
+
 impl Store {
+    fn pending_sample_source(&self, stream: Stream) -> String {
+        if !self.compact {
+            return stream.sql(PENDING);
+        }
+        let code = if stream == Stream::Performance { 0 } else { 1 };
+        format!("FROM sample l WHERE stream={code} AND local=1 AND NOT EXISTS
+            (SELECT 1 FROM sample_ack a WHERE a.profile=(SELECT pk FROM profile_key WHERE token=?1) AND a.sample=l.pk)")
+    }
+    pub fn pending_performance_count(&self, stream: Stream, profile: &str) -> Result<usize> {
+        let sql = format!("SELECT count(*) {}", self.pending_sample_source(stream));
+        self.db.query_row(&sql, [profile], |row| row.get::<_, i64>(0))
+            .map(|count| count as usize).map_err(db_err)
+    }
+
     pub fn pending_performance(&self, stream: Stream, profile: &str) -> Result<Vec<Sample>> {
-        let mut stmt = self.db.prepare(&stream.sql("SELECT body FROM local_{stream} l WHERE NOT EXISTS
-            (SELECT 1 FROM {stream}_acks a WHERE a.profile=?1 AND a.body=l.body) ORDER BY body LIMIT ?2")).map_err(db_err)?;
+        let sql = format!("SELECT body {} ORDER BY body LIMIT ?2", self.pending_sample_source(stream));
+        let mut stmt = self.db.prepare(&sql).map_err(db_err)?;
         let rows = stmt
             .query_map(params![profile, MAX_RECORDS as i64], |r| {
                 r.get::<_, String>(0)
@@ -201,17 +219,34 @@ impl Store {
         let (start, end) = range.bounds_ms();
         // A replay may only carry its envelope timestamp. Fetch all copies of in-range IDs so
         // canonical time, tier and device membership are resolved before the final date filter.
-        let mut stmt = self
-            .db
-            .prepare(&stream.sql(
+        let sql = if self.compact && start == i64::MIN && end == i64::MAX {
+            let code = if stream == Stream::Performance { 0 } else { 1 };
+            // All visible variants are already in range. Avoid materializing every sample twice.
+            format!("SELECT ?1,body FROM sample NOT INDEXED WHERE stream={code} AND local=1 AND at>=?3 AND at<?4
+            UNION ALL SELECT d.token,v.body FROM sample_source s JOIN device_key d ON d.pk=s.device
+            JOIN sample v ON v.pk=s.sample WHERE s.profile=(SELECT pk FROM profile_key WHERE token=?2) AND v.stream={code}")
+        } else if self.compact {
+            let code = if stream == Stream::Performance { 0 } else { 1 };
+            format!("WITH candidates(id) AS MATERIALIZED (
+            SELECT DISTINCT v.logical FROM sample v WHERE v.stream={code} AND v.at>=?3 AND v.at<?4
+            AND (v.local=1 OR EXISTS(SELECT 1 FROM sample_source s WHERE s.sample=v.pk
+                AND s.profile=(SELECT pk FROM profile_key WHERE token=?2)))),
+            variants AS MATERIALIZED (SELECT v.pk,v.local,v.body FROM candidates c
+                JOIN sample v ON v.stream={code} AND v.logical=c.id)
+            SELECT ?1,body FROM variants WHERE local=1 UNION ALL
+            SELECT d.token,v.body FROM variants v CROSS JOIN sample_source s ON s.sample=v.pk
+            JOIN device_key d ON d.pk=s.device WHERE s.profile=(SELECT pk FROM profile_key WHERE token=?2)")
+        } else {
+            stream.sql(
                 "WITH candidates(id) AS (
-                SELECT sample_id FROM local_{stream} WHERE at>=?3 AND at<?4
-                UNION SELECT sample_id FROM remote_{stream} WHERE profile=?2 AND at>=?3 AND at<?4
-            ) SELECT ?1,body FROM local_{stream} WHERE sample_id IN (SELECT id FROM candidates)
-            UNION ALL SELECT device,body FROM remote_{stream}
-            WHERE profile=?2 AND sample_id IN (SELECT id FROM candidates)",
-            ))
-            .map_err(db_err)?;
+            SELECT sample_id FROM local_{stream} WHERE at>=?3 AND at<?4
+            UNION SELECT sample_id FROM remote_{stream} WHERE profile=?2 AND at>=?3 AND at<?4
+        ) SELECT ?1,body FROM local_{stream} WHERE sample_id IN (SELECT id FROM candidates)
+        UNION ALL SELECT device,body FROM remote_{stream}
+        WHERE profile=?2 AND sample_id IN (SELECT id FROM candidates)",
+            )
+        };
+        let mut stmt = self.db.prepare(&sql).map_err(db_err)?;
         let rows = stmt
             .query_map(params![self.device_id()?, profile, start, end], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))

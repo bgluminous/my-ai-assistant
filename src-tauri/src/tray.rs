@@ -65,6 +65,7 @@ fn bump_seq() -> i64 {
 
 /// 切换托盘账户面板：在托盘点击位置上方弹出，再次点击（或失焦）关闭。
 fn toggle_panel(app: &AppHandle, x: f64, y: f64) {
+    if crate::operations::storage_required() { hide_panel_and_show_main(app); return; }
     let Some(win) = app.get_webview_window("tray") else {
         return;
     };
@@ -126,7 +127,7 @@ fn on_left_click(app: AppHandle, x: f64, y: f64) {
 #[tauri::command]
 pub fn tray_open_main(app: AppHandle, add_account: Option<bool>) {
     hide_panel_and_show_main(&app);
-    if add_account == Some(true) && !crate::operations::required() && !crate::operations::paused() {
+    if add_account == Some(true) && !crate::operations::storage_required() && !crate::operations::required() && !crate::operations::paused() {
         ADD_REQUESTED.store(true, Ordering::Release);
         let _ = app.emit_to(main_window::LABEL, "tray-add-account", ());
     }
@@ -159,6 +160,7 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id.as_ref() {
             #[cfg(target_os = "linux")]
             "panel" => {
+                if crate::operations::storage_required() { hide_panel_and_show_main(app); return; }
                 if let Some(panel) = app.get_webview_window("tray") {
                     // Wayland positions the window itself; there are no tray click coordinates.
                     let _ = panel.center();

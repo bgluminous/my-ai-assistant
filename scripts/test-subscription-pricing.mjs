@@ -361,8 +361,10 @@ test("Cursor and OpenCode usage show equivalent costs while retaining coverage a
     assert.equal(f.el("#usage-results").querySelector("#sum-actual"), null);
     assert.doesNotMatch(f.el("#usage-results").textContent, /实际支出|记录成本|实扣/);
     assert.doesNotMatch(f.el("#usage-overview").textContent, /实际支出|记录成本|实扣/);
-    assert.equal(f.el("#usage-body").closest("table").querySelectorAll("thead th").length, 7);
-    assert.ok([...f.el("#usage-body").children].every(row => row.children.length === 7));
+    const body = f.el("#usage-body");
+    const visibleColumns = body.closest("table").querySelectorAll("thead th:not([hidden])").length;
+    assert.equal(visibleColumns, 7);
+    for (const row of body.children) assert.equal(row.children.length, visibleColumns);
   };
   f.api.choose(["o"]); f.api.renderCursorAccount(opencode, agg, Date.now());
   assertNoSpending();

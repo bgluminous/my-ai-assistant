@@ -1,0 +1,77 @@
+.storage-dialog {
+  color: var(--text); background: radial-gradient(ellipse at 100% 0, var(--accent-soft), transparent 48%), var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 20px; padding: 30px; width: min(572px, calc(100vw - 40px));
+  max-height: calc(100dvh - 40px); overflow: auto; box-sizing: border-box;
+  box-shadow: var(--shadow-lg, 0 20px 64px #0004); font: inherit;
+}
+.storage-dialog[open] { animation: storage-enter 180ms ease-out both; }
+.storage-dialog::backdrop { background: rgba(10, 15, 30, .48); backdrop-filter: blur(3px); }
+.storage-dialog [hidden] { display: none !important; }
+.storage-header { display: flex; gap: 15px; align-items: flex-start; margin-bottom: 22px; }
+.storage-symbol {
+  flex: 0 0 46px; height: 46px; display: grid; place-items: center; border-radius: 14px;
+  color: var(--accent); background: var(--accent-soft); border: 1px solid var(--border);
+}
+.storage-header h2 { color: var(--text-strong); font-size: 20px; font-weight: 650; line-height: 1.35; margin: 0 0 5px; }
+.storage-steps { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin: 0 0 22px; padding: 0; list-style: none; }
+.storage-steps li { position: relative; display: grid; justify-items: center; align-content: start; gap: 7px;
+  text-align: center; color: var(--muted); font-size: 12px; line-height: 1.35; }
+.storage-steps li::after { content: ""; position: absolute; top: 13px; left: calc(50% + 18px);
+  width: calc(100% - 36px); height: 2px; background: var(--border); }
+.storage-steps li:last-child::after { display: none; }
+.storage-step-dot { width: 27px; height: 27px; box-sizing: border-box; display: grid; place-items: center;
+  border-radius: 50%; border: 1px solid var(--border-strong); color: var(--muted); background: var(--surface);
+  font: 600 12px/1 var(--font-sans); font-variant-numeric: tabular-nums; }
+.storage-steps [data-state="active"] { color: var(--text-strong); font-weight: 650; }
+.storage-steps [data-state="active"] .storage-step-dot { background: var(--accent-gradient); border-color: transparent;
+  color: white; box-shadow: 0 0 0 4px var(--accent-soft); }
+.storage-steps [data-state="done"] { color: var(--accent); }
+.storage-steps [data-state="done"] .storage-step-dot { color: transparent; background: var(--accent-soft); border-color: transparent; position: relative; }
+.storage-steps [data-state="done"] .storage-step-dot::before { content: ""; position: absolute; width: 9px; height: 5px;
+  border-left: 2px solid var(--accent); border-bottom: 2px solid var(--accent); transform: translateY(-1px) rotate(-45deg); }
+.storage-steps [data-state="done"]::after { background: var(--accent); opacity: .56; }
+.storage-dialog[data-panel="result"] .storage-symbol { color: var(--ok); background: var(--ok-soft); }
+.storage-header p, .storage-note, .storage-detail { font-size: 13px; line-height: 1.55; color: var(--muted); margin: 0; }
+.storage-surface, .storage-comparison { border: 1px solid var(--border); background: var(--well); border-radius: 12px; padding: 16px 18px; }
+.storage-dialog [data-storage-panel]:not([hidden]) { animation: storage-enter 190ms ease-out both; }
+.storage-line { display: flex; justify-content: space-between; align-items: baseline; gap: 15px; font-size: 13px; color: var(--muted); }
+.storage-line strong, .storage-line b, .storage-saving strong, #storage-ratio, #storage-count { font-variant-numeric: tabular-nums; }
+.storage-line strong { font-size: 20px; line-height: 1.25; color: var(--text-strong); }
+.storage-filename { margin-top: 5px; color: var(--faint); font: 11px/1.5 var(--font-mono); }
+.storage-note { margin-top: 14px; }
+.storage-message { min-height: 3.1em; font-size: 13px; text-wrap: pretty; }
+.storage-message .storage-error { margin: 0; color: var(--bad); font-size: 13px; }
+.storage-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 22px; }
+.storage-actions:empty, .storage-dialog[data-panel="work"] .storage-actions { display: none; }
+.storage-actions button { min-height: 36px; }
+#storage-progress { appearance: none; width: 100%; height: 8px; border: 0; border-radius: 99px; overflow: hidden; margin: 14px 0 8px; background: var(--border); }
+#storage-progress::-webkit-progress-bar { background: var(--border); border-radius: inherit; }
+#storage-progress::-webkit-progress-value { background: var(--accent-gradient); border-radius: inherit; transition: width 170ms ease-out; }
+#storage-progress::-moz-progress-bar { background: var(--accent-gradient); border-radius: inherit; }
+#storage-progress:indeterminate { background: var(--accent-soft); }
+#storage-progress:indeterminate::-webkit-progress-bar { background: var(--accent-gradient); animation: storage-pulse 1.2s ease-in-out infinite alternate; }
+#storage-count { min-height: 1.55em; }
+.storage-saving { display: flex; align-items: baseline; flex-wrap: wrap; gap: 10px; margin: 2px 0 15px; }
+.storage-saving strong { color: var(--text-strong); font-size: 26px; line-height: 1.2; }
+#storage-saved-label { color: var(--muted); font-size: 13px; }
+#storage-ratio { color: var(--accent); font-size: 14px; font-weight: 600; }
+.storage-line b { color: var(--text); font-weight: 600; }
+.storage-track { height: 7px; background: var(--border); border-radius: 8px; overflow: hidden; margin-top: 6px; }
+.storage-track + .storage-line { margin-top: 14px; }
+.storage-track i { display: block; height: 100%; border-radius: inherit; transform-origin: left; transform: scaleX(var(--fraction)); }
+#storage-before-bar { background: var(--faint); }
+#storage-after-bar { background: var(--accent-gradient); animation: storage-bar 200ms ease-out both; }
+#storage-zip { overflow-wrap: anywhere; margin-top: 12px; }
+@keyframes storage-enter { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+@keyframes storage-bar { from { opacity: .35; } to { opacity: 1; } }
+@keyframes storage-pulse { from { opacity: .25; } to { opacity: .75; } }
+@media (prefers-reduced-motion: reduce) {
+  .storage-dialog[open], .storage-dialog [data-storage-panel]:not([hidden]), #storage-after-bar { animation: none; }
+  #storage-progress::-webkit-progress-value { transition: none; }
+  #storage-progress:indeterminate::-webkit-progress-bar { animation: none; }
+}
+@media (max-width: 480px) {
+  .storage-dialog { padding: 20px; }
+  .storage-actions { gap: 6px; }
+}

@@ -1,9 +1,21 @@
 //! GPT 用量存档与 v1 线格式。原日志路径只用于本地旧日志身份表，不进入同步记录。
-use crate::{codex::ParsedFile, paths, pricing::TokenRow, session_scan::TimeRange};
+use crate::{codex::ParsedFile, pricing::TokenRow, session_scan::TimeRange};
 #[path = "codex_store_tiers.rs"]
 mod tiers;
 #[path = "codex_store_performance.rs"]
 mod performance;
+#[path = "codex_store_compact.rs"]
+pub(crate) mod compact;
+#[path = "storage/migration.rs"]
+pub(crate) mod migration;
+#[path = "storage/checkpoint.rs"]
+mod checkpoint;
+#[path = "storage/cache.rs"]
+mod cache;
+pub(crate) use cache::close_store;
+pub use cache::with_store;
+#[cfg(test)]
+pub(crate) use cache::StoreCache;
 use crate::codex::tier::{ObservedTiers, Tier};
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -11,7 +23,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Mutex, OnceLock};
 pub use tiers::{TierFact, TierStream};
 
 pub const MAX_RECORDS: usize = 500;
@@ -197,6 +208,7 @@ pub struct DeviceView {
 
 pub struct Store {
     pub db: Connection,
+    compact: bool,
 }
 
 // 附加状态留在既有 meta 表，旧客户端仍可打开 schema 1 的存档。
@@ -215,9 +227,44 @@ fn save_download_mode(db: &Connection, profile: &str, exclude_self_ready: bool) 
 }
 
 impl Store {
-    pub fn init(db: Connection) -> Result<Self> {
+    pub fn init(mut db: Connection) -> Result<Self> {
         db.busy_timeout(std::time::Duration::from_secs(5))
             .map_err(db_err)?;
+        let mut version = compact::version(&db)?;
+        if version.is_none() {
+            db.execute_batch("PRAGMA journal_mode=WAL")
+                .map_err(db_err)?;
+            let tx = db
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            version = compact::version(&tx)?;
+            if version.is_none() {
+                compact::register(&tx)?;
+                compact::create(&tx)?;
+                tx.execute("INSERT INTO meta VALUES ('device',?1)", [random_id()?])
+                    .map_err(db_err)?;
+                version = Some("2".into());
+            }
+            tx.commit().map_err(db_err)?;
+        }
+        match version.as_deref() {
+            Some("2") => {
+                db.execute_batch(
+                    "PRAGMA foreign_keys=ON; PRAGMA mmap_size=268435456;
+                    PRAGMA journal_size_limit=4194304; PRAGMA wal_autocheckpoint=8192;",
+                )
+                .map_err(db_err)?;
+                compact::ensure_wal(&db)?;
+                compact::register(&db)?;
+                return Ok(Self { db, compact: true });
+            }
+            Some("1") => Err("storage_upgrade_required".into()),
+            _ => Err("sync_store_version".into()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn legacy(db: Connection) -> Result<Self> {
         db.execute_batch("PRAGMA journal_mode=WAL;
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS local_sources (path TEXT PRIMARY KEY, session_id TEXT NOT NULL);
@@ -242,7 +289,7 @@ impl Store {
         let id = random_id()?;
         db.execute("INSERT OR IGNORE INTO meta VALUES ('device',?1)", [&id])
             .map_err(db_err)?;
-        Ok(Self { db })
+        Ok(Self { db, compact: false })
     }
     pub fn device_id(&self) -> Result<String> {
         self.db
@@ -252,10 +299,20 @@ impl Store {
             .map_err(db_err)
     }
     pub fn ingest(&mut self, files: Vec<(String, ParsedFile)>) -> Result<usize> {
+        self.ingest_with_progress(files, |_| {})
+    }
+
+    pub fn ingest_with_progress(
+        &mut self,
+        files: Vec<(String, ParsedFile)>,
+        mut report: impl FnMut(crate::codex_sync::StageProgress),
+    ) -> Result<usize> {
+        use crate::codex_sync::StageProgress;
+        let total = files.len();
         let device = self.device_id()?;
         let tx = self.db.transaction().map_err(db_err)?;
         let mut added = 0;
-        for (path, file) in files {
+        for (index, (path, file)) in files.into_iter().enumerate() {
             performance::archive(&tx, file.performance)?;
             let id = match file.thread_id {
                 Some(id) => id,
@@ -312,28 +369,39 @@ impl Store {
                 }
                 records.push((record, row.attribution.tiers));
             }
+            let mut compact_rows = Vec::with_capacity(records.len());
             for (record, tiers) in records {
                 if record.validate().is_err() {
                     continue;
                 }
                 let record_id = record.id();
                 tiers::archive(&tx, &record_id, tiers)?;
-                added += tx
-                    .execute(
-                        "INSERT OR IGNORE INTO local_records VALUES (?1,?2)",
-                        params![
-                            record_id,
-                            serde_json::to_string(&record).map_err(json_err)?
-                        ],
-                    )
-                    .map_err(db_err)?;
+                let body = serde_json::to_string(&record).map_err(json_err)?;
+                if self.compact {
+                    compact_rows.push((record_id, body));
+                } else {
+                    added += tx
+                        .prepare_cached("INSERT OR IGNORE INTO local_records VALUES (?1,?2)")
+                        .map_err(db_err)?
+                        .execute(params![record_id, body])
+                        .map_err(db_err)?;
+                }
             }
+            added += compact::archive_local_records(&tx, &compact_rows)?;
+            report(StageProgress::Files { done: index + 1, total });
         }
+        report(StageProgress::Saving);
         tx.commit().map_err(db_err)?;
         Ok(added)
     }
     pub fn pending(&self, profile: &str) -> Result<Vec<WireRecord>> {
-        let mut stmt = self.db.prepare("SELECT id,body FROM local_records WHERE NOT EXISTS (SELECT 1 FROM acks WHERE profile=?1 AND acks.id=local_records.id) ORDER BY id LIMIT 500").map_err(db_err)?;
+        let sql = if self.compact {
+            format!("WITH pending(pk) AS MATERIALIZED (SELECT r.pk {})
+            SELECT lower(hex(r.wire)),r.body FROM pending p CROSS JOIN usage_record r ON r.pk=p.pk ORDER BY r.wire LIMIT 500", compact::PENDING)
+        } else {
+            "SELECT id,body FROM local_records WHERE NOT EXISTS (SELECT 1 FROM acks WHERE profile=?1 AND acks.id=local_records.id) ORDER BY id LIMIT 500".into()
+        };
+        let mut stmt = self.db.prepare(&sql).map_err(db_err)?;
         let rows = stmt
             .query_map([profile], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -349,6 +417,17 @@ impl Store {
         .collect()
     }
     pub fn pending_count(&self, profile: &str) -> Result<usize> {
+        if self.compact {
+            return self
+                .db
+                .query_row(
+                    &format!("SELECT count(*) {}", compact::PENDING),
+                    [profile],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map(|n| n as usize)
+                .map_err(db_err);
+        }
         self.db.query_row("SELECT count(*) FROM local_records WHERE NOT EXISTS (SELECT 1 FROM acks WHERE profile=?1 AND acks.id=local_records.id)", [profile], |r| r.get::<_, i64>(0)).map(|n| n as usize).map_err(db_err)
     }
     pub fn prepare_profile(&mut self, profile: &str, space: &str, epoch: &str) -> Result<()> {
@@ -382,11 +461,16 @@ impl Store {
             tx.execute("DELETE FROM devices WHERE profile=?1", [profile])
                 .map_err(db_err)?;
         }
+        if self.compact && old.is_some() { compact::prune(&tx)?; }
         tx.execute("INSERT INTO profiles VALUES (?1,?2,?3,NULL,NULL) ON CONFLICT(id) DO UPDATE SET space=excluded.space,epoch=excluded.epoch,cursor=NULL,success=NULL", params![profile, space, epoch]).map_err(db_err)?;
         tx.commit().map_err(db_err)
     }
     pub fn acknowledge(&mut self, profile: &str, items: &[WireRecord]) -> Result<()> {
         let tx = self.db.transaction().map_err(db_err)?;
+        if self.compact {
+            compact::acknowledge(&tx, profile, items)?;
+            return tx.commit().map_err(db_err);
+        }
         for item in items {
             tx.execute(
                 "INSERT OR IGNORE INTO acks VALUES (?1,?2)",
@@ -448,6 +532,7 @@ impl Store {
         performance::reset(&tx, profile)?;
         tx.execute("DELETE FROM acks WHERE profile=?1", [profile])
             .map_err(db_err)?;
+        if self.compact { compact::prune(&tx)?; }
         save_download_mode(&tx, profile, false)?;
         tx.execute("UPDATE profiles SET cursor=NULL WHERE id=?1", [profile])
             .map_err(db_err)?;
@@ -486,7 +571,15 @@ impl Store {
         // 内容相同也保留每台设备的来源；记录、设备和游标同一事务提交，失败后可重读本页。
         let tx = self.db.transaction().map_err(db_err)?;
         let mut added = 0;
+        let mut by_device = BTreeMap::<&str, Vec<(String, String)>>::new();
         for r in records {
+            if self.compact {
+                by_device.entry(&r.device_id).or_default().push((
+                    r.item.record_id.clone(),
+                    serde_json::to_string(&r.item.record).map_err(json_err)?,
+                ));
+                continue;
+            }
             added += tx
                 .execute(
                     "INSERT OR IGNORE INTO remote_records VALUES (?1,?2,?3,?4)",
@@ -498,6 +591,13 @@ impl Store {
                     ],
                 )
                 .map_err(db_err)?;
+        }
+        if !by_device.is_empty() {
+            let pk = compact::intern(&tx, false, profile)?;
+            for (device, batch) in by_device {
+                let dk = compact::intern(&tx, true, device)?;
+                added += compact::receive_records(&tx, &batch, pk, dk)?;
+            }
         }
         for d in devices {
             tx.execute("INSERT INTO devices VALUES (?1,?2,?3) ON CONFLICT(profile,id) DO UPDATE SET name=excluded.name", params![profile,d.device_id,d.name]).map_err(db_err)?;
@@ -513,7 +613,12 @@ impl Store {
     }
     pub fn records(&self, profile: &str) -> Result<Vec<(String, WireRecord)>> {
         let own = self.device_id()?;
-        let mut stmt = self.db.prepare("SELECT ?2,id,body FROM local_records UNION SELECT device,id,body FROM remote_records WHERE profile=?1").map_err(db_err)?;
+        let sql = if self.compact {
+            compact::VISIBLE
+        } else {
+            "SELECT ?2,id,body FROM local_records UNION SELECT device,id,body FROM remote_records WHERE profile=?1"
+        };
+        let mut stmt = self.db.prepare(sql).map_err(db_err)?;
         let rows = stmt
             .query_map(params![profile, own], |r| {
                 Ok((
@@ -574,12 +679,22 @@ impl Store {
     pub fn clear_device(&mut self, profile: &str, device: &str) -> Result<usize> {
         let own = self.device_id()?;
         let tx = self.db.transaction().map_err(db_err)?;
-        let mut removed = tx.execute("DELETE FROM remote_records WHERE profile=?1 AND device=?2 AND json_extract(body,'$.kind')='usage'",params![profile,device]).map_err(db_err)?;
-        if device == own {
-            removed += tx.execute("DELETE FROM local_records WHERE json_extract(body,'$.kind')='usage' AND id IN (SELECT id FROM acks WHERE profile=?1)",[profile]).map_err(db_err)?;
-        }
-        tiers::clear_device(&tx, profile, device == own)?;
-        performance::clear_device(&tx, profile, device, device == own)?;
+        let removed = if self.compact {
+            let n = compact::clear_device(&tx, profile, device, device == own)?;
+            tiers::rewind(&tx, profile)?;
+            for stream in crate::codex::performance::Stream::ALL {
+                performance::rewind(&tx, profile, stream)?;
+            }
+            n
+        } else {
+            let mut removed = tx.execute("DELETE FROM remote_records WHERE profile=?1 AND device=?2 AND json_extract(body,'$.kind')='usage'",params![profile,device]).map_err(db_err)?;
+            if device == own {
+                removed += tx.execute("DELETE FROM local_records WHERE json_extract(body,'$.kind')='usage' AND id IN (SELECT id FROM acks WHERE profile=?1)",[profile]).map_err(db_err)?;
+            }
+            tiers::clear_device(&tx, profile, device == own)?;
+            performance::clear_device(&tx, profile, device, device == own)?;
+            removed
+        };
         // 保留会话关系和未上传明细。下次同步从头重放，不能跳过刚被清理的历史。
         save_download_mode(&tx, profile, false)?;
         tx.execute("UPDATE profiles SET cursor=NULL WHERE id=?1", [profile])
@@ -594,17 +709,6 @@ fn db_err(e: rusqlite::Error) -> String {
 }
 fn json_err(_: serde_json::Error) -> String {
     "sync_invalid_record".into()
-}
-pub fn with_store<T>(f: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    let _guard = LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .map_err(|_| "sync_lock_failed")?;
-    let dir = paths::app_dir().ok_or("home_dir_unavailable")?;
-    std::fs::create_dir_all(&dir).map_err(|_| "sync_store_failed")?;
-    let db = Connection::open(dir.join("codex-usage.sqlite3")).map_err(db_err)?;
-    f(&mut Store::init(db)?)
 }
 
 /// 全量关系图先确定规范事件与全部来源，再按所选设备划分互斥分项。None 表示多台所选设备共有。

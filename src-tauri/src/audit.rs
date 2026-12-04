@@ -147,6 +147,7 @@ pub fn log(event: &str, message: String, detail: Option<Value>) {
 /// 追加一条审计记录并指定级别：同一事件按结果区分轻重时使用（例如状态变为失效记 warn、
 /// 恢复有效记 info）。
 pub fn log_at(level: Level, event: &str, message: String, detail: Option<Value>) {
+    let _writing = crate::operations::writing_data_file();
     // 只在写入侧断言：读取旧日志时可能遇到已废弃的事件，不能因此失败
     debug_assert!(
         EVENTS.iter().any(|(id, ..)| *id == event),

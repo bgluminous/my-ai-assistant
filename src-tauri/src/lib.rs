@@ -14,6 +14,7 @@ mod claude_local;
 mod claude_oauth;
 mod codex;
 mod codex_store;
+mod storage_upgrade;
 mod codex_sync;
 mod codex_local;
 mod cursor;
@@ -80,6 +81,7 @@ pub fn run() {
             // 【过渡期临时代码，到期删除】旧用户目录（xilore/ 无点号）迁到 .xilore/，
             // 必须先于 settings::load 与任何 audit::log（它们会创建新目录，导致迁移被跳过）
             let migration = paths::migrate_legacy_app_dir();
+            storage_upgrade::initialize();
             settings::load();
             match migration {
                 Ok(Some(m)) => {
@@ -156,6 +158,11 @@ pub fn run() {
             match event {
                 // 关闭按钮 = 缩到托盘继续后台运行（定时刷新不中断），托盘菜单「退出」才结束进程
                 tauri::WindowEvent::CloseRequested { api, .. } => {
+                    if window.label() == main_window::LABEL && operations::storage_required() {
+                        api.prevent_close();
+                        if !operations::paused() { window.app_handle().exit(0); }
+                        return;
+                    }
                     if window.label() == main_window::LABEL && !tray::available(window.app_handle()) {
                         api.prevent_close();
                         if !operations::paused() { window.app_handle().exit(0); }
@@ -219,6 +226,8 @@ pub fn run() {
             codex_sync::codex_usage_devices,
             codex_sync::codex_usage_query,
             codex_sync::codex_usage_cache_clear,
+            storage_upgrade::storage_upgrade_status,
+            storage_upgrade::storage_upgrade_start,
             codex_local::codex_switch_local,
             codex_local::codex_force_write_local,
             codex_local::codex_logout_local,
@@ -301,6 +310,7 @@ pub fn run() {
         .expect("error while building tauri application")
         .run(|_, event| {
             if matches!(event, tauri::RunEvent::Exit) {
+                codex_store::close_store();
                 opencode_clients::shutdown();
                 #[cfg(target_os = "linux")]
                 opencode_local::appimage_engine::clear();

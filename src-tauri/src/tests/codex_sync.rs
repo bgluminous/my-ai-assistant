@@ -146,6 +146,7 @@ impl Transport for Center {
             }
         }
         Ok(Page {
+            metrics: Some(PageMetrics { processed: (next - start) as u64, remaining: (upper - next) as u64 }),
             space_id: info.space_id.clone(),
             epoch: info.epoch.clone(),
             records,
@@ -252,6 +253,71 @@ fn run(c: &Center, s: &mut store::Store) -> Result<()> {
         apply_action(s, "p", a)
     }))
 }
+#[test]
+#[ignore = "File-backed A/B benchmark for complete synchronization rounds"]
+fn file_backed_full_round_benchmark() {
+    let dir = tempfile::tempdir().unwrap();
+    let seeds = [dir.path().join("old"), dir.path().join("new")];
+    for seed in &seeds {
+        std::fs::create_dir(seed).unwrap();
+        let store =
+            store::Store::legacy(Connection::open(seed.join(store::compact::DATABASE)).unwrap())
+                .unwrap();
+        add(&store, 1500);
+    }
+    store::migration::run(&seeds[1], None, |_| {}).unwrap();
+    let mut full = [Vec::new(), Vec::new()];
+    let mut idle = [Vec::new(), Vec::new()];
+    for round in 0..22 {
+        for index in [round % 2, 1 - round % 2] {
+            let fixture = tempfile::tempdir_in(dir.path()).unwrap();
+            let path = fixture.path().join(store::compact::DATABASE);
+            std::fs::copy(seeds[index].join(store::compact::DATABASE), &path).unwrap();
+            let mut cache = store::StoreCache::default();
+            let device = Device {
+                device_id: cache
+                    .benchmark_operation(&path, index == 1, |s| s.device_id())
+                    .unwrap(),
+                name: "test".into(),
+            };
+            let center = Center::new();
+            for sample in [&mut full, &mut idle] {
+                let started = std::time::Instant::now();
+                tauri::async_runtime::block_on(exchange_with_recovery(
+                    &center,
+                    "p",
+                    device.clone(),
+                    |action| {
+                        cache.benchmark_operation(&path, index == 1, |s| {
+                            apply_action(s, "p", action)
+                        })
+                    },
+                ))
+                .unwrap();
+                if round > 0 {
+                    sample[index].push(started.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+            assert_eq!(center.records.borrow().len(), 1500);
+            assert_eq!(
+                cache
+                    .benchmark_operation(&path, index == 1, |s| s.pending_count("p"))
+                    .unwrap(),
+                0
+            );
+        }
+    }
+    for (label, mut times) in [("complete sync", full), ("idle sync", idle)] {
+        for t in &mut times {
+            t.sort_by(f64::total_cmp);
+        }
+        println!(
+            "{label}: old/new median {:.3}/{:.3} ms, p95 {:.3}/{:.3} ms",
+            times[0][10], times[1][10], times[0][19], times[1][19]
+        );
+    }
+}
+
 #[test]
 fn two_clients_full_incremental_and_retries_are_idempotent() {
     let center = Center::new();
@@ -854,7 +920,7 @@ fn http_contract_auth_paths_payload_and_opaque_cursor() {
     let (t, server) = http_once(http_ok(
         r#"{"spaceId":"s","epoch":"e","records":[],"devices":[],"nextCursor":"opaque","hasMore":false}"#,
     ));
-    tauri::async_runtime::block_on(t.changes(&h, Some("opaque+/?="), None)).unwrap();
+    assert_eq!(tauri::async_runtime::block_on(t.changes(&h, Some("opaque+/?="), None)).unwrap().metrics, None);
     let request = server.join().unwrap();
     assert!(request.contains("cursor=opaque%2B%2F%3F%3D"));
     let target = request.split_whitespace().nth(1).unwrap();
@@ -872,6 +938,35 @@ fn http_contract_auth_paths_payload_and_opaque_cursor() {
             ("cursor".into(), "opaque+/?=".into()),
         ])
     );
+}
+
+#[test]
+fn http_reads_optional_performance_progress_from_response_headers() {
+    let h = Center::new().info.into_inner();
+    let body =
+        r#"{"spaceId":"space","epoch":"epoch","samples":[],"nextCursor":"opaque","hasMore":false}"#;
+    for (remaining, expected) in [
+        (
+            "703",
+            Some(PageMetrics {
+                processed: 500,
+                remaining: 703,
+            }),
+        ),
+        ("bad", None),
+    ] {
+        let headers =
+            format!("X-Sync-Page-Processed: 500\r\nX-Sync-Remaining: {remaining}\r\nContent-Type:");
+        let (transport, server) = http_once(http_ok(body).replacen("Content-Type:", &headers, 1));
+        let page = tauri::async_runtime::block_on(transport.performance_changes(
+            &h,
+            PerformanceStream::ModelOutput,
+            None,
+        ))
+        .unwrap();
+        assert_eq!(page.metrics, expected);
+        server.join().unwrap();
+    }
 }
 
 #[test]
@@ -1216,7 +1311,7 @@ fn failed_reset_transaction_stops_recovery_without_losing_cursor_or_history() {
         .db
         .execute_batch(
             "UPDATE profiles SET cursor='invalid' WHERE id='p';
-        CREATE TRIGGER fail_reset BEFORE DELETE ON acks BEGIN SELECT RAISE(ABORT,'test'); END;",
+        CREATE TRIGGER fail_reset BEFORE DELETE ON usage_ack BEGIN SELECT RAISE(ABORT,'test'); END;",
         )
         .unwrap();
     let handshakes = center.handshakes.get();

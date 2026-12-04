@@ -13,6 +13,7 @@ const linkedSource = await readFile(new URL("../src/linked_client_ui.js", import
 const accountSource = await readFile(new URL("../src/accounts.js", import.meta.url), "utf8")
   + "\nexport { accountRow, rowErrors, openModal, onSave, applyView, switchModal, closeModal };";
 const html = await readFile(new URL("../src/index.html", import.meta.url), "utf8");
+const clientDialogSelector = "dialog.opencode-dialog";
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
 test("Linux Cursor profiles commit only after confirmation and recover unfinished switches", async () => {
@@ -111,7 +112,7 @@ async function fixture(source, { stored, invoke = async () => {}, mocks = {}, ev
     backdrop(root) { const target = root.querySelector(".modal-backdrop") || root; event(target, "pointerdown", { clientX: -1, clientY: -1 }); event(target, "click", { clientX: -1, clientY: -1 }); },
     order: () => [...document.querySelectorAll("#accounts-body tr")].map(row => row.dataset.id),
     handle: id => document.querySelector(`[data-id="${id}"] .account-order-handle`),
-    button: text => [...document.querySelectorAll("dialog button")].find(button => button.textContent === text),
+    button: text => [...document.querySelectorAll(`${clientDialogSelector} button`)].find(button => button.textContent === text),
   };
 }
 
@@ -616,18 +617,18 @@ test("OpenCode add stays local until a method is chosen and imports only the sel
   } });
   f.api.addOpenCode(ids => { completed = [...ids]; });
   assert.equal(f.calls.length, 0);
-  assert.equal(f.document.querySelector("dialog .status").hidden, true);
-  assert.ok(f.document.querySelector('dialog input[type="text"]'));
+  assert.equal(f.document.querySelector(`${clientDialogSelector} .status`).hidden, true);
+  assert.ok(f.document.querySelector(`${clientDialogSelector} input[type="text"]`));
   assert.ok(f.button("从本机导入")); assert.ok(f.button("新增 OAuth 授权"));
-  f.document.querySelector("dialog input").value = "工作备注";
+  f.document.querySelector(`${clientDialogSelector} input`).value = "工作备注";
   await f.button("从本机导入").onclick();
   assert.equal(f.calls.length, 1);
-  assert.equal(f.document.querySelector("dialog .status").hidden, true);
-  f.document.querySelector("dialog select").value = "wrk_b";
+  assert.equal(f.document.querySelector(`${clientDialogSelector} .status`).hidden, true);
+  f.document.querySelector(`${clientDialogSelector} select`).value = "wrk_b";
   await f.button("导入账户").onclick();
   assert.equal(JSON.stringify(f.calls[1].args), '{"kind":"opencode","workspaceId":"wrk_b","note":"工作备注"}');
   assert.deepEqual(completed, ["account-b"]);
-  assert.equal(f.document.querySelectorAll("dialog").length, 0);
+  assert.equal(f.document.querySelectorAll(clientDialogSelector).length, 0);
 });
 
 test("OAuth add carries the draft note and returns to the picker when cancelled", async () => {
@@ -636,17 +637,18 @@ test("OAuth add carries the draft note and returns to the picker when cancelled"
     if (cmd === "opencode_oauth_cancel") return null;
     throw new Error(`Unexpected ${cmd}`);
   } });
-  f.api.addOpenCode(); f.document.querySelector("dialog input").value = "我的账户";
+  f.api.addOpenCode(); f.document.querySelector(`${clientDialogSelector} input`).value = "我的账户";
   f.button("新增 OAuth 授权").onclick(); await tick();
   assert.equal(f.calls[0].args.note, "我的账户");
   assert.equal(f.calls[0].cmd, "opencode_oauth_start");
-  const dialogs = f.document.querySelectorAll("dialog");
+  const dialogs = f.document.querySelectorAll(clientDialogSelector);
+  assert.equal(dialogs.length, 2);
   assert.equal(dialogs[1].querySelector(".status").hidden, false);
   assert.ok(dialogs[1].querySelector('input[type="text"]'));
   f.event(dialogs[1].querySelector(".modal-foot button"), "click"); await tick();
   assert.equal(f.calls[1].cmd, "opencode_oauth_cancel");
-  assert.equal(f.document.querySelectorAll("dialog").length, 1);
-  assert.equal(f.document.querySelector("dialog input").value, "我的账户");
+  assert.equal(f.document.querySelectorAll(clientDialogSelector).length, 1);
+  assert.equal(f.document.querySelector(`${clientDialogSelector} input`).value, "我的账户");
 });
 
 test("failed OpenCode cancellation retries the same attempt and ignores an in-flight poll", async () => {
@@ -669,7 +671,7 @@ test("failed OpenCode cancellation retries the same attempt and ignores an in-fl
       void f.api.switchOpenCode("account", () => completed++);
       await tick(); await f.button("仅 CLI").onclick();
     } else await f.api.authorizeOpenCode(null, () => completed++);
-    const root = f.document.querySelector("dialog"), cancel = root.querySelector(".modal-foot button");
+    const root = f.document.querySelector(clientDialogSelector), cancel = root.querySelector(".modal-foot button");
     const polling = [...f.timers.values()][0]();
     f.event(cancel, "click"); await tick();
     assert.equal(cancels, 1); assert.equal(root.isConnected, true);
@@ -705,7 +707,7 @@ test("native OpenCode authorization retries a failed poll and settles an expired
   await tick();
   assert.equal(polls, 2);
   assert.equal(f.timers.size, 0);
-  assert.match(f.document.querySelector("dialog .status").textContent, /授权已取消或超时/);
+  assert.match(f.document.querySelector(`${clientDialogSelector} .status`).textContent, /授权已取消或超时/);
   assert.equal(await switching, false);
 });
 
@@ -769,19 +771,19 @@ test("editing OpenCode notes retries a failed save without losing the draft", as
     return {};
   } });
   f.api.editOpenCode({ id: "a", token: "wrk_a", note: "old", opencodeAuthorized: true, refreshIntervalMinutes: 15, autoRefreshToken: false }, () => completed++);
-  const renewal = f.document.querySelector('dialog input[role="switch"]');
+  const renewal = f.document.querySelector(`${clientDialogSelector} input[role="switch"]`);
   assert.equal(renewal.checked, false);
   renewal.checked = true;
-  assert.equal(f.document.querySelector("dialog select").value, "15");
-  f.document.querySelector("dialog select").value = "5";
-  assert.equal(f.document.querySelector("dialog .status").hidden, true);
-  assert.ok(f.document.querySelector('dialog input[type="text"]'));
-  f.document.querySelector("dialog input").value = "new";
+  assert.equal(f.document.querySelector(`${clientDialogSelector} select`).value, "15");
+  f.document.querySelector(`${clientDialogSelector} select`).value = "5";
+  assert.equal(f.document.querySelector(`${clientDialogSelector} .status`).hidden, true);
+  assert.ok(f.document.querySelector(`${clientDialogSelector} input[type="text"]`));
+  f.document.querySelector(`${clientDialogSelector} input`).value = "new";
   await f.button("保存").onclick();
-  assert.equal(f.document.querySelector("dialog input").value, "new");
-  assert.equal(f.document.querySelector("dialog select").value, "5");
-  assert.equal(f.document.querySelector("dialog .status").hidden, false);
-  assert.match(f.document.querySelector("dialog .status").textContent, /write failed/);
+  assert.equal(f.document.querySelector(`${clientDialogSelector} input`).value, "new");
+  assert.equal(f.document.querySelector(`${clientDialogSelector} select`).value, "5");
+  assert.equal(f.document.querySelector(`${clientDialogSelector} .status`).hidden, false);
+  assert.match(f.document.querySelector(`${clientDialogSelector} .status`).textContent, /write failed/);
   assert.equal(f.button("保存").disabled, false);
   await f.button("保存").onclick();
   assert.equal(f.calls[1].args.note, "new"); assert.equal(completed, 1);
@@ -794,7 +796,7 @@ test("editing OpenCode notes retries a failed save without losing the draft", as
 test("saving an automatic OpenCode note keeps the email fallback automatic", async () => {
   const f = await fixture(oauthSource);
   f.api.editOpenCode({ id: "a", token: "wrk_a", note: "a@example.invalid", noteAuto: true });
-  assert.equal(f.document.querySelector("dialog input").value, "");
+  assert.equal(f.document.querySelector(`${clientDialogSelector} input`).value, "");
   await f.button("保存").onclick();
   assert.equal(f.calls[0].args.note, "");
   assert.equal(f.calls[0].args.refreshIntervalMinutes, null);
@@ -1020,7 +1022,7 @@ test("all account editors confirm Escape and backdrop separately and restore foc
       trigger.focus();
       if (kind === "opencode") f.api.editOpenCode({ id: "a", token: "wrk_a", note: "draft" });
       else f.api.openModal({ id: "a", kind, token: "token", note: "draft" });
-      return f.document.querySelector(kind === "opencode" ? "dialog" : "#account-modal");
+      return f.document.querySelector(kind === "opencode" ? clientDialogSelector : "#account-modal");
     };
     const root = open(), hint = root.querySelector(".modal-close-hint");
     f.backdrop(root);
@@ -1054,7 +1056,7 @@ test("Escape ignores held-key repeats without extending its two-second confirmat
     const f = await fixture(kind === "opencode" ? oauthSource : accountSource);
     if (kind === "opencode") f.api.editOpenCode({ id: "a", token: "wrk_a", note: "draft" });
     else f.api.openModal(null, kind);
-    const root = f.document.querySelector(kind === "opencode" ? "dialog" : "#account-modal");
+    const root = f.document.querySelector(kind === "opencode" ? clientDialogSelector : "#account-modal");
     const hint = root.querySelector(".modal-close-hint");
     f.event(root, "keydown", { key: "Escape" });
     f.advance(1999);
@@ -1186,7 +1188,7 @@ test("OpenCode saving uses the same busy hint for Escape, backdrop and explicit 
   const pending = deferred();
   const f = await fixture(oauthSource, { invoke: () => pending.promise });
   f.api.editOpenCode({ id: "a", token: "wrk_a", note: "draft" });
-  const root = f.document.querySelector("dialog"), input = root.querySelector("input");
+  const root = f.document.querySelector(clientDialogSelector), input = root.querySelector("input");
   const saving = f.button("保存").onclick();
   await f.button("保存").onclick(); assert.equal(f.calls.length, 1);
   assert.equal(input.disabled, true);
@@ -1342,7 +1344,7 @@ test("each installed endpoint has a direct switch button and opening the dialog 
     } });
     const task = f.api.switchLocalClients({ id: "fixture", kind: "codex" });
     await tick();
-    const root = f.document.querySelector("dialog");
+    const root = f.document.querySelector(clientDialogSelector);
     const buttons = [...root.querySelectorAll(".modal-foot button")].filter(button => !button.hidden);
     assert.deepEqual(buttons.map(button => button.textContent), ["仅 CLI", "仅 Desktop", "两端一起"]);
     assert.deepEqual(buttons.map(button => button.disabled), [!cli, !desktop, !(cli && desktop)]);
@@ -1365,11 +1367,11 @@ test("a Desktop failure remains partial and duplicate switch clicks share one op
     : { state: "complete", switched: false, clients: [{ target: "cli", status: "success" }, { target: "desktop", status: "failed", error: "client_launch_failed" }] } });
   const task = f.api.switchLocalClients({ id: "fixture", kind: "codex" }, () => completed++);
   assert.equal(f.api.switchLocalClients({ id: "fixture", kind: "codex" }), task);
-  assert.equal(f.document.querySelectorAll("dialog").length, 1);
+  assert.equal(f.document.querySelectorAll(clientDialogSelector).length, 1);
   await tick(); await f.button("两端一起").onclick();
   assert.equal(await task, false); assert.equal(completed, 1);
   f.advance(3000);
-  const status = f.document.querySelector("dialog .status");
+  const status = f.document.querySelector(`${clientDialogSelector} .status`);
   assert.equal(status.classList.contains("bad"), true);
   assert.match(f.document.querySelector(".opencode-content").textContent, /CLI：切换成功/);
   assert.match(f.document.querySelector(".opencode-content").textContent, /Desktop：.*启动失败/);
@@ -1386,11 +1388,11 @@ test("cancelling first Desktop binding never switches the CLI", async () => {
   void f.api.switchLocalClients({ id: "fixture", kind: "claude" }); await tick();
   const switching = f.button("两端一起").onclick(); await tick();
   await f.button("开始绑定").onclick();
-  const binding = [...f.document.querySelectorAll("dialog")].at(-1);
+  const binding = [...f.document.querySelectorAll(clientDialogSelector)].at(-1);
   f.event(binding.querySelector(".modal-foot button"), "click"); await tick(); await switching;
   assert.equal(f.calls.some(c => c.cmd === "local_clients_switch"), false);
   assert.equal(f.calls.filter(c => c.cmd === "claude_desktop_binding_cancel").length, 1);
-  assert.equal(f.document.querySelectorAll("dialog").length, 1);
+  assert.equal(f.document.querySelectorAll(clientDialogSelector).length, 1);
 });
 
 test("successful Desktop binding restores its session before linked switching", async () => {
@@ -1435,7 +1437,7 @@ test("a rejected Desktop identity can be rebound after original login recovery",
   }});
   void f.api.bindClaudeDesktop("fixture");
   await f.button("开始绑定").onclick(); await f.button("完成绑定").onclick();
-  assert.match(f.document.querySelector("dialog .status").textContent,/账户.*不符/);
+  assert.match(f.document.querySelector(`${clientDialogSelector} .status`).textContent,/账户.*不符/);
   await f.button("重新绑定").onclick();
   assert.equal(f.calls.filter(c=>c.cmd==="claude_desktop_binding_start").length,2);
 });
@@ -1460,7 +1462,7 @@ test("Codex force write remains available after failure and uses the shared swit
   assert.equal(f.api.switchLocalClients(account), done);
   assert.deepEqual(completed, []);
   await f.button("写入保存的凭据副本").onclick();
-  assert.match(f.document.querySelector("dialog .status").textContent,/credential_write_failed/);
+  assert.match(f.document.querySelector(`${clientDialogSelector} .status`).textContent,/credential_write_failed/);
   await f.button("写入保存的凭据副本").onclick();
   assert.equal(await done, true);
   assert.deepEqual(completed, [true]);
@@ -1512,7 +1514,7 @@ test("one button click submits exactly its own endpoints for every provider", as
       assert.equal(writes.length, 1);
       assert.equal(writes[0].args.target, target);
       assert.equal(writes[0].args.closeDesktop, target !== "cli");
-      assert.equal(f.document.querySelectorAll("dialog .client-endpoint-result").length, clients.length);
+      assert.equal(f.document.querySelectorAll(`${clientDialogSelector} .client-endpoint-result`).length, clients.length);
       const close = f.button("关闭（3s）");
       assert.ok(close);
       f.advance(1000);
@@ -1521,7 +1523,7 @@ test("one button click submits exactly its own endpoints for every provider", as
       assert.equal(close.textContent, "关闭（1s）");
       assert.equal(close.isConnected, true);
       f.advance(1);
-      assert.equal(f.document.querySelector("dialog"), null);
+      assert.equal(f.document.querySelectorAll(clientDialogSelector).length, 0);
     }
   }
 });
@@ -1537,7 +1539,7 @@ test("manually closing a switch result during refresh cancels its countdown befo
   assert.equal(await first, true);
   f.event(f.button("关闭（3s）"), "click");
   await tick();
-  assert.equal(f.document.querySelector("dialog"), null);
+  assert.equal(f.document.querySelectorAll(clientDialogSelector).length, 0);
   assert.equal(f.timers.size, 0);
 
   const next = f.api.switchLocalClients({ id: "next", kind: "codex" });
@@ -1545,7 +1547,7 @@ test("manually closing a switch result during refresh cancels its countdown befo
   refresh.resolve();
   await switching;
   f.advance(3000);
-  const root = f.document.querySelector("dialog");
+  const root = f.document.querySelector(clientDialogSelector);
   assert.ok(root);
   f.event(root, "keydown", { key: "Escape" });
   assert.equal(await next, false);
@@ -1601,9 +1603,9 @@ test("unavailable endpoints stay disabled and Escape dismisses without switching
     assert.equal(absent.button(label).disabled, true);
     await absent.button(label).onclick();
   }
-  absent.event(absent.document.querySelector("dialog"), "keydown", { key: "Escape" });
+  absent.event(absent.document.querySelector(clientDialogSelector), "keydown", { key: "Escape" });
   assert.equal(await done, false);
   await tick();
-  assert.equal(absent.document.querySelector("dialog"), null);
+  assert.equal(absent.document.querySelectorAll(clientDialogSelector).length, 0);
   assert.equal(absent.calls.some(c=>c.cmd==="local_clients_switch"),false);
 });

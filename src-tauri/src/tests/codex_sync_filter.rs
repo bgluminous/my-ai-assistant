@@ -297,6 +297,7 @@ impl Transport for EmptyContinuation {
         exclude_device_id: Option<&str>,
     ) -> Result<Page> {
         Ok(Page {
+            metrics: None,
             space_id: h.space_id.clone(),
             epoch: h.epoch.clone(),
             records: vec![],

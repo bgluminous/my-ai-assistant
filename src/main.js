@@ -8,6 +8,7 @@ import { initSettings } from "./settings.js";
 import { initAbout } from "./about.js";
 import { initAppUpdate } from "./app_update.js";
 import { initRawEvents } from "./raw_events.js";
+import { initStorageUpgrade } from "./storage_upgrade.js";
 
 function setupTheme() {
   const root = document.documentElement;
@@ -78,14 +79,16 @@ async function revealWindow() {
 setupDesktopGuards();
 setupTheme();
 setupTabs();
-initAccounts();
-initUsage();
-initRawEvents();
-initAudit();
-initPricing();
-initProxy();
-initSettings();
-initAbout();
-void initAppUpdate();
+void initStorageUpgrade(() => {
+  initAccounts();
+  initUsage();
+  initRawEvents();
+  initAudit();
+  initPricing();
+  initProxy();
+  initSettings();
+  initAbout();
+  void initAppUpdate();
+});
 // 两帧 rAF 确保浏览器完成首次布局与绘制后才显示窗口
 requestAnimationFrame(() => requestAnimationFrame(() => { void revealWindow(); }));

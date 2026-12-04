@@ -819,32 +819,80 @@ pub async fn codex_scan_sessions(
 }
 
 pub(crate) fn collect_sessions(home: Option<String>) -> (Vec<(String, ParsedFile)>, Vec<String>) {
-    let roots = codex_roots(home);
-    let mut files = Vec::new();
-    let mut scanned_roots: Vec<String> = Vec::new();
+    collect_sessions_with_progress(home, |_| {})
+}
 
-    for root in &roots {
-        let first = files.len();
-        let mut root_used = false;
+pub(crate) fn collect_sessions_with_progress(
+    home: Option<String>,
+    mut report: impl FnMut(crate::codex_sync::StageProgress),
+) -> (Vec<(String, ParsedFile)>, Vec<String>) {
+    use crate::codex_sync::StageProgress;
+    let mut entries = Vec::new();
+    let mut groups = Vec::new();
+    report(StageProgress::Discovering { done: 0 });
+    for root in codex_roots(home) {
+        let first = entries.len();
+        let mut used = false;
         for sub in ["sessions", "archived_sessions"] {
             let dir = root.join(sub);
             if !dir.exists() {
                 continue;
             }
-            root_used = true;
-            for entry in WalkDir::new(&dir).into_iter().filter_map(|e| e.ok()) {
-                if !session_scan::is_jsonl_file(&entry) {
-                    continue;
+            used = true;
+            for entry in WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
+                if session_scan::is_jsonl_file(&entry) {
+                    entries.push(entry);
+                    report(StageProgress::Discovering {
+                        done: entries.len(),
+                    });
                 }
-                files.push((entry.path().to_string_lossy().to_string(), scan_cache().get_or_parse(&entry, parse_file)));
             }
         }
-        if root_used {
-            let _ = tier::apply_feedback(root, &mut files[first..]);
-            scanned_roots.push(root.to_string_lossy().to_string());
+        if used {
+            groups.push((root, first..entries.len()));
         }
     }
+    let total = entries.len();
+    let mut files = Vec::with_capacity(total);
+    report(StageProgress::Files { done: 0, total });
+    for entry in entries {
+        files.push((
+            entry.path().to_string_lossy().into_owned(),
+            scan_cache().get_or_parse(&entry, parse_file),
+        ));
+        report(StageProgress::Files {
+            done: files.len(),
+            total,
+        });
+    }
 
+    let mut feedback = Vec::new();
+    let mut threads_total = 0;
+    let mut scanned_roots = Vec::new();
+    for (root, range) in groups {
+        scanned_roots.push(root.to_string_lossy().into_owned());
+        if root.join("logs_2.sqlite").is_file() {
+            let threads = tier::feedback_threads(&files[range.clone()]);
+            threads_total += threads.len();
+            feedback.push((root, range, threads));
+        }
+    }
+    if threads_total > 0 {
+        let mut done = 0;
+        report(StageProgress::Feedback {
+            done,
+            total: threads_total,
+        });
+        for (root, range, threads) in feedback {
+            let _ = tier::apply_feedback(&root, &mut files[range], threads, || {
+                done += 1;
+                report(StageProgress::Feedback {
+                    done,
+                    total: threads_total,
+                });
+            });
+        }
+    }
     (files, scanned_roots)
 }
 

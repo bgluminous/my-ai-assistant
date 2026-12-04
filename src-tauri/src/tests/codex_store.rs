@@ -419,7 +419,16 @@ fn check_archived_thread_tier_backfill(unset_first: bool) {
     let mut peer = open("reader.sqlite");
     local.prepare_profile("p", "space", "epoch").unwrap();
     peer.prepare_profile("p", "space", "epoch").unwrap();
-    assert_eq!(local.ingest(scan()).unwrap(), 2);
+    use crate::codex_sync::StageProgress;
+    let mut stages = Vec::new();
+    let (files, _) = crate::codex::collect_sessions_with_progress(
+        Some(dir.0.to_string_lossy().into_owned()), |stage| stages.push(stage));
+    assert!(stages.contains(&StageProgress::Discovering { done: 1 }));
+    assert!(stages.contains(&StageProgress::Files { done: 1, total: 1 }));
+    assert!(stages.contains(&StageProgress::Feedback { done: 1, total: 1 }));
+    stages.clear();
+    assert_eq!(local.ingest_with_progress(files, |stage| stages.push(stage)).unwrap(), 2);
+    assert_eq!(stages, [StageProgress::Files { done: 1, total: 1 }, StageProgress::Saving]);
     let records = local.pending("p").unwrap();
     let id = &records
         .iter()
