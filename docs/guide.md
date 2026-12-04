@@ -91,6 +91,14 @@ The charts break down tokens and costs by model, source, and token type.
 - **ChatGPT devices** can be selected individually, together, or alongside other sources.
   Choose **ChatGPT · All devices** to include every device. Charts and bills count a record
   collected by multiple selected devices once under **Shared across devices**.
+- Model details show median (P50) ChatGPT time to first token in seconds for each model and tier
+  across the selected dates and devices. Hover for the mean latency and number of measured turns.
+  Each turn excludes timed context compaction before the first token. Overlaps count once.
+  Rescanning retained logs backfills the adjusted times and syncs them to other devices.
+  The first output speed estimates all generated tokens, including reasoning, text and tool
+  arguments, from the first to last output of each response. The second divides final reply text
+  tokens by their output time. Both exclude tool execution and waits between requests. Hover over
+  either line for its sample count. A dash indicates missing timing for that line.
 - ChatGPT usage distinguishes Standard, Fast and Ultrafast for each model. The first scan
   backfills the tier from local Codex logs. A request’s sampling log supersedes its thread default
   when it arrives. Unresolved usage is priced at the standard rate. Devices and sync servers that
@@ -142,8 +150,10 @@ Choose **Quit** from the tray menu to exit.
   Claude Desktop bindings stay on the machine where they were created.
 - **GPT usage sync.** Usage stays local by default. To share it across devices, open **Settings**
   and select **GPT usage sync**. Enter your HTTPS server and sync key, test the connection, then
-  select **Done**. The server can read model names, timestamps, token counts, and session
-  identifiers. Use **Copy prompt** on the same page for instructions to host a compatible server.
+  select **Done**. The server receives model and tier data, times, token counts and record IDs.
+  Compatible peers also sync first-token and final text timings. Servers supporting model output
+  speed receive each response’s output token count and estimated generation time. Use **Copy
+  prompt** on the same page for instructions to host a compatible server.
 
   - If the sync account is disabled, automatic sync pauses. After the administrator re-enables the
     account, select **Refresh** on the **Usage** page to resume syncing.

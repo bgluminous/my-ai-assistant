@@ -9,6 +9,7 @@ use crate::{
     session_scan::TimeRange,
     settings,
 };
+use crate::codex::performance::{Sample, SourcedSample, Stream as PerformanceStream};
 use serde::{Deserialize, Serialize};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -191,6 +192,7 @@ pub enum SyncPhase {
     Uploading,
     Downloading,
     ServiceTiers,
+    ModelPerformance,
     Recovering,
     Completed,
     Failed,
@@ -564,6 +566,22 @@ pub struct TierPage {
     pub has_more: bool,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PerformanceBatch<T> {
+    pub space_id: String,
+    pub epoch: String,
+    pub samples: Vec<T>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PerformancePage {
+    #[serde(flatten)]
+    pub batch: PerformanceBatch<SourcedSample>,
+    pub next_cursor: String,
+    pub has_more: bool,
+}
+
 // 泛型传输边界让测试替身与真实 HTTP 走同一同步状态机，无需正式服务端。
 pub trait Transport {
     async fn handshake(&self) -> Result<Handshake>;
@@ -574,6 +592,23 @@ pub trait Transport {
         cursor: Option<&str>,
         exclude_device_id: Option<&str>,
     ) -> Result<Page>;
+    async fn push_performance(
+        &self,
+        _h: &Handshake,
+        _stream: PerformanceStream,
+        _device: &str,
+        _samples: &[Sample],
+    ) -> Result<PerformanceBatch<Sample>> {
+        Err("sync_protocol_invalid".into())
+    }
+    async fn performance_changes(
+        &self,
+        _h: &Handshake,
+        _stream: PerformanceStream,
+        _cursor: Option<&str>,
+    ) -> Result<PerformancePage> {
+        Err("sync_protocol_invalid".into())
+    }
     async fn push_tiers(
         &self,
         _h: &Handshake,
@@ -631,6 +666,20 @@ impl HttpTransport {
             .request(method, format!("{}/api/v1/codex-usage/{path}", self.base))
             .bearer_auth(&self.key)
             .header("Accept", "application/json")
+    }
+    fn stream_page(
+        &self,
+        path: &str,
+        h: &Handshake,
+        cursor: Option<&str>,
+    ) -> reqwest::RequestBuilder {
+        let req = self
+            .request(reqwest::Method::GET, path)
+            .query(&[("spaceId", &h.space_id), ("epoch", &h.epoch)]);
+        match cursor {
+            Some(c) => req.query(&[("cursor", c)]),
+            None => req,
+        }
     }
     async fn response<T: serde::de::DeserializeOwned>(
         &self,
@@ -706,14 +755,33 @@ impl Transport for HttpTransport {
         .await
     }
     async fn tier_changes(&self, h: &Handshake, stream: TierStream, cursor: Option<&str>) -> Result<TierPage> {
-        let mut req = self
-            .request(reqwest::Method::GET, stream.endpoint())
-            .query(&[("spaceId", &h.space_id), ("epoch", &h.epoch)]);
-        if let Some(c) = cursor {
-            req = req.query(&[("cursor", c)]);
-        }
-        self.response(req).await
+        self.response(self.stream_page(stream.endpoint(), h, cursor)).await
     }
+    async fn push_performance(
+        &self,
+        h: &Handshake,
+        stream: PerformanceStream,
+        device: &str,
+        samples: &[Sample],
+    ) -> Result<PerformanceBatch<Sample>> {
+        self.response(
+            self.request(reqwest::Method::POST, stream.endpoint())
+                .json(&serde_json::json!({
+                    "spaceId": h.space_id, "epoch": h.epoch, "deviceId": device, "samples": samples
+                })),
+        )
+        .await
+    }
+    async fn performance_changes(
+        &self,
+        h: &Handshake,
+        stream: PerformanceStream,
+        cursor: Option<&str>,
+    ) -> Result<PerformancePage> {
+        self.response(self.stream_page(stream.endpoint(), h, cursor))
+            .await
+    }
+
 }
 
 /// DB 回调包含代次检查；测试可注入内存库。每页事务与每次确认独立提交，失败从断点恢复。
@@ -733,6 +801,7 @@ enum ExchangeProgress {
     Uploading { uploaded: usize, total: usize },
     Downloading { records: usize, pages: usize },
     ServiceTiers,
+    ModelPerformance,
     Recovering,
 }
 impl SyncProgress {
@@ -740,6 +809,7 @@ impl SyncProgress {
         match event {
             ExchangeProgress::Connecting => self.phase = SyncPhase::Connecting,
             ExchangeProgress::ServiceTiers => self.phase = SyncPhase::ServiceTiers,
+            ExchangeProgress::ModelPerformance => self.phase = SyncPhase::ModelPerformance,
             ExchangeProgress::Uploading { uploaded, total } => {
                 self.phase = SyncPhase::Uploading;
                 self.uploaded_records = uploaded;
@@ -875,6 +945,12 @@ async fn exchange_progress<T: Transport>(
             exchange_tiers(transport, &h, TierStream::Sampling, &device.device_id, &mut db).await?;
         }
     }
+    for stream in PerformanceStream::ALL {
+        if h.capabilities.iter().any(|c| c == stream.capability()) {
+            progress(ExchangeProgress::ModelPerformance)?;
+            exchange_performance(transport, &h, stream, &device.device_id, &mut db).await?;
+        }
+    }
     let _ = profile; // 空间只由上层的固定 DB 回调选择，服务端不能控制本地存储命名空间。
     db(DbAction::Finish)?;
     Ok(())
@@ -912,7 +988,7 @@ async fn exchange_tiers<T: Transport>(
         }
         db(DbAction::AckTiers(stream, sent))?;
     }
-    let DbReply::TierCursor(mut cursor) = db(DbAction::TierCursor(stream))? else {
+    let DbReply::StreamCursor(mut cursor) = db(DbAction::TierCursor(stream))? else {
         return Err("sync_protocol_invalid".into());
     };
     let mut seen = std::collections::HashSet::new();
@@ -932,6 +1008,60 @@ async fn exchange_tiers<T: Transport>(
         }
         cursor = Some(page.next_cursor.clone());
         db(DbAction::TierPage(stream, page.batch.tiers, page.next_cursor))?;
+        if !page.has_more {
+            return Ok(());
+        }
+    }
+}
+
+async fn exchange_performance<T: Transport>(
+    transport: &T,
+    h: &Handshake,
+    stream: PerformanceStream,
+    device: &str,
+    db: &mut impl FnMut(DbAction) -> Result<DbReply>,
+) -> Result<()> {
+    loop {
+        let DbReply::Performance(mut sent) = db(DbAction::PendingPerformance(stream))? else {
+            return Err("sync_protocol_invalid".into());
+        };
+        if sent.is_empty() {
+            break;
+        }
+        let mut ack = transport.push_performance(h, stream, device, &sent).await?;
+        if ack.space_id != h.space_id || ack.epoch != h.epoch {
+            return Err("sync_reset_required".into());
+        }
+        sent.sort();
+        ack.samples.sort();
+        if sent != ack.samples {
+            return Err("sync_protocol_invalid".into());
+        }
+        db(DbAction::AckPerformance(stream, sent))?;
+    }
+    let DbReply::StreamCursor(mut cursor) = db(DbAction::PerformanceCursor(stream))? else {
+        return Err("sync_protocol_invalid".into());
+    };
+    let mut seen: std::collections::HashSet<_> = cursor.iter().cloned().collect();
+    loop {
+        let page = transport.performance_changes(h, stream, cursor.as_deref()).await?;
+        if page.batch.space_id != h.space_id || page.batch.epoch != h.epoch {
+            return Err("sync_reset_required".into());
+        }
+        if page.batch.samples.len() > MAX_RECORDS
+            || page.next_cursor.is_empty()
+            || page.next_cursor.len() > 4096
+            || (page.has_more
+                && (page.batch.samples.is_empty() || !seen.insert(page.next_cursor.clone())))
+        {
+            return Err("sync_protocol_invalid".into());
+        }
+        cursor = Some(page.next_cursor.clone());
+        db(DbAction::PerformancePage(
+            stream,
+            page.batch.samples,
+            page.next_cursor,
+        ))?;
         if !page.has_more {
             return Ok(());
         }
@@ -1033,6 +1163,10 @@ pub enum DbAction {
     Ack(Vec<WireRecord>),
     DownloadState,
     Page(Page, bool),
+    PendingPerformance(PerformanceStream),
+    AckPerformance(PerformanceStream, Vec<Sample>),
+    PerformanceCursor(PerformanceStream),
+    PerformancePage(PerformanceStream, Vec<SourcedSample>, String),
     PendingTiers(TierStream),
     AckTiers(TierStream, Vec<TierFact>),
     TierCursor(TierStream),
@@ -1043,7 +1177,8 @@ pub enum DbReply {
     Done,
     Pending(Vec<WireRecord>),
     Tiers(Vec<TierFact>),
-    TierCursor(Option<String>),
+    Performance(Vec<Sample>),
+    StreamCursor(Option<String>),
     Count(usize),
     DownloadState {
         cursor: Option<String>,
@@ -1073,9 +1208,17 @@ pub fn apply_action(s: &mut store::Store, profile: &str, action: DbAction) -> Re
                 exclude_self_ready,
             )?;
         }
+        DbAction::PendingPerformance(stream) => {
+            return Ok(DbReply::Performance(s.pending_performance(stream, profile)?))
+        }
+        DbAction::AckPerformance(stream, samples) => s.acknowledge_performance(stream, profile, &samples)?,
+        DbAction::PerformanceCursor(stream) => {
+            return Ok(DbReply::StreamCursor(s.performance_cursor(stream, profile)?))
+        }
+        DbAction::PerformancePage(stream, samples, cursor) => s.apply_performance(stream, profile, &samples, &cursor)?,
         DbAction::PendingTiers(stream) => return Ok(DbReply::Tiers(s.pending_tiers(profile, stream)?)),
         DbAction::AckTiers(stream, facts) => s.acknowledge_tiers(profile, stream, &facts)?,
-        DbAction::TierCursor(stream) => return Ok(DbReply::TierCursor(s.tier_cursor(profile, stream)?)),
+        DbAction::TierCursor(stream) => return Ok(DbReply::StreamCursor(s.tier_cursor(profile, stream)?)),
         DbAction::TierPage(stream, facts, cursor) => s.apply_tiers(profile, stream, &facts, &cursor)?,
         DbAction::Finish => s.finish(profile)?,
     }
@@ -1230,27 +1373,35 @@ pub async fn query(
         };
         let count = files.len();
         let profile = cfg.profile()?;
-        let (records, tiers) = checked(generation, || {
+        let range = TimeRange::new(days, since_ms, until_ms);
+        let (records, tiers, performance, model_outputs) = checked(generation, || {
             store::with_store(|s| {
                 if scan {
                     s.ingest(files)?;
                 }
-                Ok((s.records(&profile)?, s.tiers(&profile)?))
+                Ok((
+                    s.records(&profile)?,
+                    s.tiers(&profile)?,
+                    s.performance_samples(PerformanceStream::Performance, &profile, &range)?,
+                    s.performance_samples(PerformanceStream::ModelOutput, &profile, &range)?,
+                ))
             })
         })?;
         let (groups, sessions) = store::group_usage_rows(
             records,
             &tiers,
             &device_ids,
-            &TimeRange::new(days, since_ms, until_ms),
+            &range,
         );
         let hourly = pricing::hourly_dates_for(since_ms, until_ms.map(|u| u - 1));
         let prices = pricing::load();
+        let model_performance = codex::performance::aggregate(performance, model_outputs, &device_ids, &range, &prices);
         let (aggregate, device_breakdown) = price_device_groups(groups, &prices, hourly.as_deref());
         checked(generation, || {
             Ok(codex::CodexScan {
                 aggregate,
                 device_breakdown,
+                model_performance,
                 files_scanned: count,
                 sessions,
                 roots,

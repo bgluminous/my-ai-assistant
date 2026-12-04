@@ -66,7 +66,7 @@ async function fixture(name, { sync, ipc, accounts = [], globalMinutes = 0, sync
     const handlers = listeners.get(type) || []; handlers.push(fn); listeners.set(type, handlers); return () => {};
   }, resetError: error => String(error).replace(/^Error: /, ""), toast: (kind, text) => hooks.statuses.push({ kind, text }),
   dismissToast() {}, fillStatus: (node, kind, text) => { node.textContent = text; },
-  chartAnimMs: () => 0 };
+  escapeHtml: value => String(value), fmtInt: value => String(value), chartAnimMs: () => 0 };
   class DetailEvent extends Event { constructor(type, options) { super(type); this.detail = options?.detail; } }
   const context = vm.createContext({ console, Date: ClockDate, ...clock, hooks, Element: Node, Option: Node, CustomEvent: DetailEvent,
     window: { ...clock, addEventListener: target.addEventListener.bind(target), dispatchEvent: target.dispatchEvent.bind(target) },
@@ -90,7 +90,7 @@ async function fixture(name, { sync, ipc, accounts = [], globalMinutes = 0, sync
       renderCursorAccount = hooks.noop;
       rebuildChips = applyVisibility = syncRangeControls = hooks.noop;
       deletedDirty = false;
-      export { refreshUsage, loadView };
+      export { refreshUsage, loadView, renderModelDetails };
       export function choose(key) { panelVisible = true; renderedFor = ""; selectedKeys.clear(); if (key !== "all") selectedKeys.add(key); syncSelection(); }
       export function shiftDay(offset) { anchor = new Date(dayStartMs(offset)); }
       export function state() { return { loading, manual: !!manualRefresh, local: overviewResults.get("local") }; }`,
@@ -472,12 +472,42 @@ test("a hidden statistics view reloads local data when shown again", async () =>
   assert.equal(f.hooks.renders.at(-1).value.aggregate.totalTokens, 25);
 });
 
+test("model rows show median latency, the mean and turn count on hover, and weighted output speed", async () => {
+  const f = await fixture("usage");
+  const models = [{ model: "model-fast" }, { model: "other" }];
+  f.api.renderModelDetails(models, {
+    "model-fast": { firstTokenMedianMs: 2000, firstTokenMs: 12000, turns: 3, contentTokens: 200, outputMs: 4000, messages: 2,
+      modelResponses: 3, modelOutputTokens: 400, modelOutputMs: 5000 },
+    "model-ultrafast": { firstTokenMedianMs: 0, firstTokenMs: 0, turns: 1, messages: 0 },
+    "output-only": { firstTokenMedianMs: null, firstTokenMs: 0, turns: 0, contentTokens: 10, outputMs: 500, messages: 1 },
+    "model-output-only": { modelResponses: 1, modelOutputTokens: 45, modelOutputMs: 500 },
+  });
+  const rows = f.el("#usage-body").children;
+  assert.equal(f.el("#usage-output-speed").hidden, false);
+  assert.match(rows[0].innerHTML, /title="平均延迟 4\.00 秒，3 个有效回合[^"]*">2\.00<\/td>/);
+  assert.match(rows[1].innerHTML, /title="有效回合数为 0">—<\/td>/);
+  assert.match(rows[2].innerHTML, /title="平均延迟 0\.00 秒，1 个有效回合[^"]*">0\.00<\/td>/);
+  const speeds = row => [...row.innerHTML.split('<td class="num"><span class="output-speeds">').at(-1)
+    .matchAll(/class="output-speed-line" title="([^"]*)"><span class="muted">([^<]+)<\/span><span>([^<]+)<\/span>/g)];
+  assert.deepEqual(rows.map(row => speeds(row).map(match => match[3])), [
+    ["80.0", "50.0"], ["—", "—"], ["—", "—"], ["—", "20.0"], ["90.0", "—"],
+  ]);
+  assert.deepEqual(speeds(rows[0]).map(match => match[2]), ["模型输出（估算）", "可见回复正文"]);
+  assert.match(speeds(rows[0])[0][1], /工具调用参数.*有效响应数为 3/);
+  assert.match(speeds(rows[0])[1][1], /2 条有效回复/);
+  assert.ok(rows.every(row => (row.innerHTML.match(/<td\b/g) || []).length === 9));
+  f.api.renderModelDetails(models, null);
+  assert.equal(f.el("#usage-output-speed").hidden, true);
+  assert.equal(f.el("#usage-body").children.length, 2);
+  assert.equal((f.el("#usage-body").children[0].innerHTML.match(/<td\b/g) || []).length, 7);
+});
+
 test("GPT cache broadcasts redraw the Tray without fetching other sources", async () => {
   const f = await fixture("tray_panel", { accounts: [{ id: "cursor", kind: "cursor" }] });
   f.api.choose("overview");
   await f.api.loadOverview();
   const before = f.calls.length;
-  await f.broadcast("usage-cache-changed", { key: "usage-cache:v8:scan4:all::", origin: "another-window" });
+  await f.broadcast("usage-cache-changed", { key: "usage-cache:v8:scan8:all::", origin: "another-window" });
   assert.equal(f.calls.length, before);
 });
 

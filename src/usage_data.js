@@ -11,14 +11,14 @@ import { invoke, emit, listen } from "./shared.js";
 // Claude 键：cscan:${rangeKey}:${home}，rangeKey 同 Codex（本地 Claude Code 会话扫描）。
 
 export const USAGE_CACHE_PREFIX = "usage-cache:v8:";
-export const CODEX_SCAN_CACHE_PREFIX = "scan4:";
+export const CODEX_SCAN_CACHE_PREFIX = "scan8:";
 export const USAGE_CACHE_EVENT = "usage-cache-changed";
 
 // 老版 Cursor 额度统计和旧版 Codex 模型分组合计都需要重新计算。
 try {
   for (let i = localStorage.length - 1; i >= 0; i -= 1) {
     const k = localStorage.key(i);
-    if (k && (/^usage-cache:v[234567]:/.test(k) || /^usage-cache:v8:scan[23]:/.test(k))) {
+    if (k && (/^usage-cache:v[234567]:/.test(k) || /^usage-cache:v8:scan[2-7]:/.test(k))) {
       localStorage.removeItem(k);
     }
   }

@@ -65,8 +65,10 @@ let proxy;
 const ports = [];
 let dropUploadPath = null;
 let dropChangeAt = 0;
+let pageToInterrupt = "/api/v1/codex-usage/changes";
 let changeCount = 0;
 let legacyMode = false;
+let modelOutputSpeed = true;
 let tierSamples = true;
 let closed = false;
 
@@ -187,7 +189,15 @@ try {
           case "drop-push-response": dropUploadPath = "/api/v1/codex-usage/push"; break;
           case "drop-tier-response": dropUploadPath = "/api/v1/codex-usage/tiers"; break;
           case "drop-sample-response": dropUploadPath = "/api/v1/codex-usage/tiers/samples"; break;
-          case "drop-second-page": dropChangeAt = 2; changeCount = 0; break;
+          case "drop-model-output-response": dropUploadPath = "/api/v1/codex-usage/model-output-speed"; break;
+          case "drop-performance-response": dropUploadPath = "/api/v1/codex-usage/performance"; break;
+          case "drop-second-model-output-page":
+            pageToInterrupt = "/api/v1/codex-usage/model-output-speed";
+            dropChangeAt = 2; changeCount = 0; break;
+          case "drop-second-performance-page":
+          case "drop-second-page":
+            pageToInterrupt = body.action === "drop-second-page" ? "/api/v1/codex-usage/changes" : "/api/v1/codex-usage/performance";
+            dropChangeAt = 2; changeCount = 0; break;
           case "restart": await closeServer(backend); await startBackend(); break;
           case "epoch":
             assert.match(body.accountId, /^[a-f0-9]{32}$/);
@@ -205,6 +215,10 @@ try {
             assert.equal(typeof body.enabled, "boolean");
             legacyMode = body.enabled;
             break;
+          case "model-output-speed":
+            assert.equal(typeof body.enabled, "boolean");
+            modelOutputSpeed = body.enabled;
+            break;
           case "tier-samples":
             assert.equal(typeof body.enabled, "boolean");
             tierSamples = body.enabled;
@@ -219,7 +233,8 @@ try {
     if (!req.url.startsWith("/maa/")) { res.writeHead(404).end(); return; }
     const path = req.url.slice(4);
     const route = path.split("?")[0];
-    if ((legacyMode && route === "/api/v1/codex-usage/tiers") ||
+    if ((legacyMode && ["/api/v1/codex-usage/tiers", "/api/v1/codex-usage/performance"].includes(route)) ||
+        ((legacyMode || !modelOutputSpeed) && route === "/api/v1/codex-usage/model-output-speed") ||
         ((legacyMode || !tierSamples) && route === "/api/v1/codex-usage/tiers/samples")) {
       res.writeHead(404).end();
       return;
@@ -232,14 +247,15 @@ try {
     const upstream = httpRequest({ host: "127.0.0.1", port: backend.address().port,
       method: req.method, path, headers: req.headers }, (response) => {
       const loseUpload = req.method === "POST" && path === dropUploadPath;
-      const isChanges = path.startsWith("/api/v1/codex-usage/changes?");
-      if ((legacyMode || !tierSamples) && path === "/api/v1/codex-usage/handshake" && response.statusCode === 200) {
+      const isChanges = req.method === "GET" && route === pageToInterrupt;
+      if ((legacyMode || !tierSamples || !modelOutputSpeed) && path === "/api/v1/codex-usage/handshake" && response.statusCode === 200) {
         const chunks = [];
         response.on("data", chunk => chunks.push(chunk));
         response.on("end", () => {
           const handshake = JSON.parse(Buffer.concat(chunks).toString("utf8"));
           if (legacyMode) delete handshake.capabilities;
-          else handshake.capabilities = handshake.capabilities.filter(c => c !== "service-tier-samples-v1");
+          else handshake.capabilities = handshake.capabilities.filter(c =>
+            (tierSamples || c !== "service-tier-samples-v1") && (modelOutputSpeed || c !== "model-output-speed-v1"));
           const body = Buffer.from(JSON.stringify(handshake));
           const headers = { ...response.headers, "content-length": body.length };
           delete headers["transfer-encoding"];
@@ -264,7 +280,8 @@ try {
     req.pipe(upstream);
   }));
   console.log("Running actual MAA Rust sync over HTTPS /maa prefix against the server's HTTP routes and MySQL mappers");
-  const test = process.argv[3] === "--tiers-only" ? "live_server_interoperability_service_tiers" : "live_server_interoperability";
+  const selections = { "--tiers-only": "live_server_interoperability_service_tiers", "--performance-only": "live_server_interoperability_model_performance" };
+  const test = selections[process.argv[3]] || "live_server_interoperability";
   await processRun(executable, [test, "--ignored", "--nocapture", "--test-threads=1"], {
     stream: true,
     env: { ...safeEnv, MAA_TEST_SERVER_URL: `https://127.0.0.1:${proxy.address().port}/maa`,

@@ -239,10 +239,12 @@
             <div class="chart-box"><h4 data-i18n="usage.tokensByAccountOrSource"></h4><div class="pie-layout"><div class="chart-canvas"><canvas id="chart-sources"></canvas></div><ul id="legend-sources" class="pie-legend" data-i18n-aria-label="usage.legend"></ul></div></div>
           </div>
           <div class="table-wrap">
-            <table>
+            <table id="usage-model-table">
               <thead>
                 <tr>
                   <th data-i18n="usage.model"></th><th class="num" data-i18n="usage.input"></th><th class="num" data-i18n="usage.cacheRead"></th><th class="num" data-i18n="usage.cacheWrite"></th><th class="num" data-i18n="usage.output"></th><th class="num" data-i18n="usage.totalTokens2"></th><th class="num" data-i18n="usage.equivalentApiCost"></th>
+                  <th id="usage-first-token" class="num" scope="col" data-i18n="usage.p50FirstToken" hidden></th>
+                  <th id="usage-output-speed" class="num" scope="col" data-i18n="usage.avgOutputSpeed" hidden></th>
                 </tr>
               </thead>
               <tbody id="usage-body"></tbody>

@@ -314,6 +314,25 @@ struct DuringPage<'a> {
     inserted: Cell<bool>,
 }
 impl Transport for DuringPage<'_> {
+    async fn push_performance(
+        &self,
+        h: &Handshake,
+        stream: PerformanceStream,
+        device: &str,
+        samples: &[Sample],
+    ) -> Result<PerformanceBatch<Sample>> {
+        self.reader
+            .push_performance(h, stream, device, samples)
+            .await
+    }
+    async fn performance_changes(
+        &self,
+        h: &Handshake,
+        stream: PerformanceStream,
+        cursor: Option<&str>,
+    ) -> Result<PerformancePage> {
+        self.reader.performance_changes(h, stream, cursor).await
+    }
     async fn push_tiers(
         &self,
         h: &Handshake,
@@ -366,6 +385,192 @@ fn live_environment() -> (PathBuf, Vec<u8>, Harness) {
         control_key: std::env::var("MAA_TEST_CONTROL_KEY").unwrap(),
     };
     (root, ca, harness)
+}
+
+#[test]
+#[ignore = "Run server-integration.mjs with --performance-only and an isolated development database"]
+fn live_server_interoperability_model_performance() {
+    tauri::async_runtime::block_on(async {
+        let (root, ca, harness) = live_environment();
+        let account = harness.create("模型性能联调").await;
+        let key = account["key"].as_str().unwrap();
+        let mut a = Client::new(&root, "PerfA", &harness.base, key, &ca);
+        let mut b = Client::new(&root, "PerfB", &harness.base, key, &ca);
+        let mut remote = Client::new(&root, "PerfReader", &harness.base, key, &ca);
+        let samples = |client: &Client, ids: &[String]| {
+            let range = TimeRange::new(None, None, None);
+            let samples = client
+                .store
+                .performance_samples(PerformanceStream::Performance, &client.profile(), &range)
+                .unwrap();
+            let outputs = client
+                .store
+                .performance_samples(PerformanceStream::ModelOutput, &client.profile(), &range)
+                .unwrap();
+            codex::performance::aggregate(samples, outputs, ids, &range, &pricing::defaults())
+        };
+        let check = |client: &Client, ids: &[String]| {
+            let groups = samples(client, ids);
+            let row = &groups["gpt-6.2-astra"];
+            assert_eq!(
+                (
+                    row.turns,
+                    row.first_token_ms,
+                    row.messages,
+                    row.content_tokens,
+                    row.output_ms
+                ),
+                (2, 4000, 2, 200, 4000)
+            );
+            let speed = &groups["speed-fixture"];
+            assert_eq!(
+                (
+                    speed.model_responses,
+                    speed.model_output_tokens,
+                    speed.model_output_ms
+                ),
+                (2, 220, 3000)
+            );
+            assert_eq!(
+                (speed.messages, speed.content_tokens, speed.output_ms),
+                (1, 45, 1000)
+            );
+        };
+        harness
+            .control(json!({"action":"legacy-mode","enabled":true}))
+            .await;
+        write_log(
+            &a,
+            "source.jsonl",
+            &codex::performance::tests::fixture_log("origin", None),
+        );
+        write_log(
+            &a,
+            "generation.jsonl",
+            &codex::performance::tests::output_fixture("generation", None, 5000),
+        );
+        a.sync().await.unwrap();
+        check(&a, &[]);
+        assert_eq!(
+            a.store
+                .pending_performance(PerformanceStream::Performance, &a.profile())
+                .unwrap()
+                .len(),
+            5
+        );
+        harness
+            .control(json!({"action":"legacy-mode","enabled":false}))
+            .await;
+        // A server supporting final-text performance can independently omit model output.
+        harness
+            .control(json!({"action":"model-output-speed","enabled":false}))
+            .await;
+        a.sync().await.unwrap();
+        remote.sync().await.unwrap();
+        let old_server = &samples(&remote, &[])["speed-fixture"];
+        assert_eq!((old_server.messages, old_server.model_responses), (1, 0));
+        assert_eq!(
+            a.store
+                .pending_performance(PerformanceStream::ModelOutput, &a.profile())
+                .unwrap()
+                .len(),
+            2
+        );
+        harness
+            .control(json!({"action":"model-output-speed","enabled":true}))
+            .await;
+        harness
+            .control(json!({"action":"drop-model-output-response"}))
+            .await;
+        assert_eq!(a.sync().await.unwrap_err(), "sync_network");
+        a.sync().await.unwrap();
+        assert!(a
+            .store
+            .pending_performance(PerformanceStream::ModelOutput, &a.profile())
+            .unwrap()
+            .is_empty());
+        let mut bulk = vec![json!({"type":"session_meta","payload":{"id":"bulk"}}).to_string()];
+        for index in 0..501 {
+            let id = format!("bulk-{index}");
+            bulk.push(
+                json!({"type":"turn_context","payload":{"turn_id":id,"model":"bulk-model"}})
+                    .to_string(),
+            );
+            bulk.push(json!({"type":"event_msg","payload":{"type":"item_completed","turn_id":id,
+                "item":{"type":"Reasoning","id":id},"started_at_ms":100000,"completed_at_ms":101000}}).to_string());
+            bulk.push(
+                json!({"type":"token_usage_record","payload":{"thread_id":"bulk","turn_id":id,
+                "response_id":id,"usage":{"output_tokens":30}}})
+                .to_string(),
+            );
+            bulk.push(
+                json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":id,
+                "completed_at":100000,"time_to_first_token_ms":8}})
+                .to_string(),
+            );
+        }
+        write_log(&a, "bulk.jsonl", &bulk.join("\n"));
+        harness
+            .control(json!({"action":"drop-performance-response"}))
+            .await;
+        assert_eq!(a.sync().await.unwrap_err(), "sync_network");
+        a.sync().await.unwrap();
+        assert!(a
+            .store
+            .pending_performance(PerformanceStream::Performance, &a.profile())
+            .unwrap()
+            .is_empty());
+        harness
+            .control(json!({"action":"drop-second-performance-page"}))
+            .await;
+        assert_eq!(remote.sync().await.unwrap_err(), "sync_network");
+        assert!(remote
+            .store
+            .performance_cursor(PerformanceStream::Performance, &remote.profile())
+            .unwrap()
+            .is_some());
+        remote.reopen();
+        harness
+            .control(json!({"action":"drop-second-model-output-page"}))
+            .await;
+        assert_eq!(remote.sync().await.unwrap_err(), "sync_network");
+        assert!(remote
+            .store
+            .performance_cursor(PerformanceStream::ModelOutput, &remote.profile())
+            .unwrap()
+            .is_some());
+        remote.reopen();
+        remote.sync().await.unwrap();
+        check(&remote, &[]);
+        let bulk = &samples(&remote, &[])["bulk-model"];
+        assert_eq!(
+            (bulk.turns, bulk.model_responses, bulk.model_output_tokens),
+            (501, 501, 15030)
+        );
+        assert!(remote
+            .store
+            .pending_performance(PerformanceStream::Performance, &remote.profile())
+            .unwrap()
+            .is_empty());
+        write_log(
+            &b,
+            "fork.jsonl",
+            &codex::performance::tests::fixture_log("fork", Some("origin")),
+        );
+        write_log(
+            &b,
+            "generation-fork.jsonl",
+            &codex::performance::tests::output_fixture("generation-fork", Some("generation"), 5000),
+        );
+        b.sync().await.unwrap();
+        remote.sync().await.unwrap();
+        let aid = a.own().device_id;
+        let bid = b.own().device_id;
+        for ids in [vec![aid.clone()], vec![bid.clone()], vec![aid, bid]] {
+            check(&remote, &ids);
+        }
+        println!("PASS: both output speeds on a log-free device, fork deduplication, legacy backfill and independent upload/page retries");
+    });
 }
 
 #[test]

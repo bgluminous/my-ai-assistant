@@ -59,6 +59,7 @@ fn file(id: &str, forked_from: Option<&str>, created_ms: i64, rows: Vec<CachedRo
         forked_from_id: forked_from.map(str::to_string),
         created: DateTime::from_timestamp_millis(created_ms),
         had_meta: true,
+        performance: Vec::new(),
         rows,
     }
 }

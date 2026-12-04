@@ -196,8 +196,11 @@ pub(super) fn apply_feedback(
 ) -> rusqlite::Result<()> {
     let threads: HashSet<_> = files
         .iter()
-        .flat_map(|(_, f)| &f.rows)
-        .filter_map(|r| r.attribution.turn.as_ref().map(|t| t.0.as_str()))
+        .flat_map(|(_, file)| {
+            file.rows.iter().map(|row| &row.attribution)
+                .chain(file.performance.iter().map(|sample| &sample.attribution))
+        })
+        .filter_map(|a| a.turn.as_ref().map(|t| t.0.as_str()))
         .collect();
     if threads.is_empty() {
         return Ok(());
@@ -222,10 +225,12 @@ pub(super) fn apply_feedback(
         }
     }
     for (_, file) in files {
-        for row in &mut file.rows {
-            if let Some(tag) = row.attribution.turn.as_ref().and_then(|id| tags.get(id)) {
+        let attributions = file.rows.iter_mut().map(|row| &mut row.attribution)
+            .chain(file.performance.iter_mut().map(|sample| &mut sample.attribution));
+        for attribution in attributions {
+            if let Some(tag) = attribution.turn.as_ref().and_then(|id| tags.get(id)) {
                 // The request's sampling tags supersede its thread default, including an explicit unset.
-                row.attribution.tiers = *tag;
+                attribution.tiers = *tag;
             }
         }
     }

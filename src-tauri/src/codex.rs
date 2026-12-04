@@ -1,5 +1,7 @@
 #[path = "codex_tier.rs"]
 pub(crate) mod tier;
+#[path = "codex_performance.rs"]
+pub(crate) mod performance;
 
 use chrono::{DateTime, TimeZone, Utc};
 use serde::Serialize;
@@ -456,6 +458,7 @@ pub async fn codex_usage(jwt: String) -> Result<CodexUsage, String> {
 pub struct CodexScan {
     pub aggregate: UsageAggregate,
     pub device_breakdown: Vec<DeviceUsage>,
+    pub model_performance: std::collections::BTreeMap<String, performance::ModelPerformance>,
     pub files_scanned: usize,
     pub sessions: usize,
     pub roots: Vec<String>,
@@ -573,6 +576,7 @@ pub(crate) struct ParsedFile {
     /// 是否含会话元信息（用于计会话数）。
     pub had_meta: bool,
     pub rows: Vec<CachedRow>,
+    pub performance: Vec<performance::Observation>,
 }
 
 fn scan_cache() -> &'static FileCache<ParsedFile> {
@@ -597,6 +601,9 @@ fn parse_file(path: &std::path::Path) -> ParsedFile {
     let mut current_model = String::new();
     let mut identity_taken = false;
     let mut context = tier::TurnState::default();
+    let mut turn_models = performance::TurnModels::default();
+    let mut compactions = performance::CompactionTimings::default();
+    let mut model_outputs = performance::ResponseWindow::default();
     let mut request = None;
     let mut counted = std::collections::HashMap::new();
     for line in text.lines() {
@@ -610,12 +617,14 @@ fn parse_file(path: &std::path::Path) -> ParsedFile {
         };
         let typ = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
         let payload = v.get("payload").cloned().unwrap_or(Value::Null);
+        model_outputs.record(typ, &v, &context, &turn_models, file.thread_id.as_deref());
         match typ {
             "session_meta" | "turn_context" => {
                 file.had_meta = true;
                 request = None;
                 if typ == "session_meta" {
                     context.thread = json_str(&payload, "id");
+                    turn_models.session = json_str(&payload, "model");
                     context.turn = None;
                 } else {
                     context.turn = json_str(&payload, "turn_id");
@@ -631,6 +640,9 @@ fn parse_file(path: &std::path::Path) -> ParsedFile {
                 if let Some(m) = payload.get("model").and_then(|x| x.as_str()) {
                     if !m.is_empty() {
                         current_model = m.to_string();
+                        if let Some(turn) = &context.turn {
+                            turn_models.record(turn, m);
+                        }
                     }
                 }
             }
@@ -645,6 +657,12 @@ fn parse_file(path: &std::path::Path) -> ParsedFile {
             }
             "event_msg" => {
                 let event = payload["type"].as_str();
+                compactions.record(&payload, v["timestamp"].as_str());
+                if let Some(sample) = performance::observation(
+                    &payload, v["timestamp"].as_str(), &context, &turn_models,
+                ) {
+                    file.performance.push(sample);
+                }
                 if event == Some("thread_settings_applied") {
                     context.apply(&payload);
                 }
@@ -721,6 +739,8 @@ fn parse_file(path: &std::path::Path) -> ParsedFile {
             _ => {}
         }
     }
+    compactions.apply(&mut file.performance);
+    model_outputs.finish(&mut file.performance);
     file
 }
 

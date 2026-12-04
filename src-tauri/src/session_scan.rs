@@ -52,6 +52,10 @@ impl TimeRange {
         }
     }
 
+    pub(crate) fn bounds_ms(&self) -> (i64, i64) {
+        (self.cutoff.map_or(i64::MIN, |t| t.timestamp_millis()), self.until.map_or(i64::MAX, |t| t.timestamp_millis()))
+    }
+
     pub fn contains(&self, ts: Option<DateTime<Utc>>) -> bool {
         let Some(ts) = ts else {
             return true;

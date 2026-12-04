@@ -736,6 +736,21 @@ tbody tr:first-child td { border-top: none; }
 tbody tr { transition: background-color 0.12s; }
 tbody tr:hover { background: var(--surface-2); }
 .num { text-align: right; font-variant-numeric: tabular-nums; }
+.output-speeds { display: inline-grid; gap: 3px; }
+.output-speed-line { display: flex; justify-content: flex-end; align-items: baseline; gap: 0.65em; white-space: nowrap; }
+.output-speed-line .muted { font-size: 0.9em; }
+@media (max-width: 900px) {
+  #usage-model-table :is(th, td):first-child {
+    position: sticky;
+    left: 0;
+    z-index: 1;
+    max-width: min(36vw, 15rem);
+    overflow-wrap: anywhere;
+    background: var(--surface);
+  }
+  #usage-model-table thead th:first-child { z-index: 2; background: var(--surface-2); }
+  #usage-model-table tbody tr:hover td:first-child { background: var(--surface-2); }
+}
 
 .tag {
   display: inline-block;

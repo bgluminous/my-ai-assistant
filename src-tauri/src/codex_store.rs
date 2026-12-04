@@ -2,6 +2,8 @@
 use crate::{codex::ParsedFile, paths, pricing::TokenRow, session_scan::TimeRange};
 #[path = "codex_store_tiers.rs"]
 mod tiers;
+#[path = "codex_store_performance.rs"]
+mod performance;
 use crate::codex::tier::{ObservedTiers, Tier};
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -234,6 +236,7 @@ impl Store {
             return Err("sync_store_version".into());
         }
         tiers::init(&db)?;
+        performance::init(&db)?;
         db.execute("INSERT OR IGNORE INTO meta VALUES ('schema','1')", [])
             .map_err(db_err)?;
         let id = random_id()?;
@@ -253,6 +256,7 @@ impl Store {
         let tx = self.db.transaction().map_err(db_err)?;
         let mut added = 0;
         for (path, file) in files {
+            performance::archive(&tx, file.performance)?;
             let id = match file.thread_id {
                 Some(id) => id,
                 None => {
@@ -365,12 +369,14 @@ impl Store {
             .map_err(db_err)?;
         save_download_mode(&tx, profile, false)?;
         tiers::reset(&tx, profile)?;
+        performance::reset(&tx, profile)?;
         // 空间身份变化不得把旧空间缓存混入新空间。单纯服务重建则保留历史，重新确认本机记录。
         if old
             .as_ref()
             .is_some_and(|(s, _)| s.as_deref() != Some(space))
         {
             tiers::clear_space(&tx, profile)?;
+            performance::clear_space(&tx, profile)?;
             tx.execute("DELETE FROM remote_records WHERE profile=?1", [profile])
                 .map_err(db_err)?;
             tx.execute("DELETE FROM devices WHERE profile=?1", [profile])
@@ -439,6 +445,7 @@ impl Store {
     pub fn reset_sync(&mut self, profile: &str) -> Result<()> {
         let tx = self.db.transaction().map_err(db_err)?;
         tiers::reset(&tx, profile)?;
+        performance::reset(&tx, profile)?;
         tx.execute("DELETE FROM acks WHERE profile=?1", [profile])
             .map_err(db_err)?;
         save_download_mode(&tx, profile, false)?;
@@ -572,6 +579,7 @@ impl Store {
             removed += tx.execute("DELETE FROM local_records WHERE json_extract(body,'$.kind')='usage' AND id IN (SELECT id FROM acks WHERE profile=?1)",[profile]).map_err(db_err)?;
         }
         tiers::clear_device(&tx, profile, device == own)?;
+        performance::clear_device(&tx, profile, device, device == own)?;
         // 保留会话关系和未上传明细。下次同步从头重放，不能跳过刚被清理的历史。
         save_download_mode(&tx, profile, false)?;
         tx.execute("UPDATE profiles SET cursor=NULL WHERE id=?1", [profile])

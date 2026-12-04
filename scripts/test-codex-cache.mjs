@@ -33,16 +33,20 @@ async function fixture(invoke, values = new Map()) {
 }
 function scan(tokens) { return { aggregate: { totalTokens: tokens }, roots: [], sessions: 1, filesScanned: 1 }; }
 
-test("Codex rebuilds old tier groupings without discarding other sources", async () => {
-  const oldKey = "usage-cache:v8:scan3:all::";
+test("Codex rebuilds cached aggregates missing current tiers or medians without discarding other sources", async () => {
+  const oldTiers = "usage-cache:v8:scan3:all::";
+  const oldMean = "usage-cache:v8:scan6:all::";
+  const oldSpeed = "usage-cache:v8:scan7:all::";
   const oldEntry = JSON.stringify({ at: Date.now(), scan: scan(10) });
-  const storage = new Map([[oldKey, oldEntry], ["usage-cache:v8:cscan:all:", oldEntry]]);
+  const storage = new Map([[oldTiers, oldEntry], [oldMean, oldEntry], [oldSpeed, oldEntry], ["usage-cache:v8:cscan:all:", oldEntry]]);
   const calls = [];
   const { api } = await fixture(async (cmd) => { calls.push(cmd); return scan(20); }, storage);
-  assert.equal(storage.has(oldKey), false);
+  assert.equal(storage.has(oldTiers), false);
+  assert.equal(storage.has(oldMean), false);
+  assert.equal(storage.has(oldSpeed), false);
   assert.equal(api.getCachedClaudeScan("all").scan.aggregate.totalTokens, 10);
   // A window still running the older client may write its old summary after startup.
-  storage.set(oldKey, oldEntry);
+  storage.set(oldSpeed, oldEntry);
   assert.equal(api.getCachedScan("all"), null);
   const fresh = await api.fetchCodexScan({ key: "all", archiveOnly: true });
   assert.equal(fresh.scan.aggregate.totalTokens, 20);

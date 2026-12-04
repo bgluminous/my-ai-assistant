@@ -582,6 +582,60 @@ function renderBreakdown(agg) {
       .join("");
 }
 
+function performanceCells(stats) {
+  const { turns = 0, firstTokenMs, firstTokenMedianMs, messages = 0, contentTokens, outputMs,
+    modelResponses = 0, modelOutputTokens, modelOutputMs } = stats || {};
+  const format = (value, digits) => Number.isFinite(value) ? value.toLocaleString(locale(), {
+    minimumFractionDigits: digits, maximumFractionDigits: digits,
+  }) : "—";
+  const cell = (number, hint) => `<td class="num" title="${escapeHtml(hint)}">${number}</td>`;
+  const median = turns && firstTokenMedianMs != null ? firstTokenMedianMs / 1000 : null;
+  const latencyHint = turns
+    ? translate("usage.firstTokenSummary", format(firstTokenMs / turns / 1000, 2), fmtInt(turns))
+    : translate("usage.noFirstTokenSamples");
+  const speedLine = (label, hint, tokens, ms, count) => {
+    const speed = count && ms > 0 ? tokens * 1000 / ms : null;
+    return `<span class="output-speed-line" title="${escapeHtml(translate(hint, fmtInt(count)))}"><span class="muted">${escapeHtml(translate(label))}</span><span>${format(speed, 1)}</span></span>`;
+  };
+  return cell(format(median, 2), latencyHint)
+    + '<td class="num"><span class="output-speeds">'
+    + speedLine("usage.modelOutputSpeed", "usage.modelOutputSamples", modelOutputTokens, modelOutputMs, modelResponses)
+    + speedLine("usage.visibleReplySpeed", "usage.outputSpeedSamples", contentTokens, outputMs, messages)
+    + '</span></td>';
+}
+
+function renderModelDetails(models, modelPerformance) {
+  const body = el("#usage-body");
+  body.replaceChildren();
+  const showPerformance = modelPerformance !== null;
+  el("#usage-first-token").hidden = !showPerformance;
+  el("#usage-output-speed").hidden = !showPerformance;
+  const metrics = new Map(Object.entries(modelPerformance || {}));
+  for (const m of models) {
+    const tr = document.createElement("tr");
+    const priceTag = m.priced
+      ? `<span class="tag">${escapeHtml(m.pricedAs)}</span>`
+      : `<span class="tag unpriced">${escapeHtml(translate("rawEvents.unpriced"))}</span>`;
+    tr.innerHTML = `
+      <td>${escapeHtml(m.model)} ${priceTag}</td>
+      ${tokenCostCell(m.inputTokens, m.inputUsd, m.priced)}
+      ${tokenCostCell(m.cacheReadTokens, m.cacheReadUsd, m.priced)}
+      ${tokenCostCell(m.cacheWriteTokens, m.cacheWriteUsd, m.priced)}
+      ${tokenCostCell(m.outputTokens, m.outputUsd, m.priced)}
+      <td class="num" title="${fmtInt(m.totalTokens)}">${fmtTokens(m.totalTokens)}</td>
+      <td class="num">${m.priced ? fmtUsd(m.equivalentUsd) : "—"}</td>
+      ${showPerformance ? performanceCells(metrics.get(m.model)) : ""}`;
+    metrics.delete(m.model);
+    body.append(tr);
+  }
+  // A timed reply can exist before a usage row arrives, or on the other side of midnight.
+  for (const [model, stats] of metrics) {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `<td>${escapeHtml(model)}</td>${'<td class="num">—</td>'.repeat(6)}${performanceCells(stats)}`;
+    body.append(tr);
+  }
+}
+
 let lastAggRender = null; // 单位切换时用当前数据即时重绘
 
 /**
@@ -592,12 +646,12 @@ let lastAggRender = null; // 单位切换时用当前数据即时重绘
  * 总览按账户分段，缺省使用 agg 单列。
  * 各模型等价费用饼图直接取合并后的 agg.models，不区分来源。
  */
-function renderAggregate(agg, { metaText, plan, dailySources }) {
+function renderAggregate(agg, { metaText, plan, dailySources, modelPerformance = null }) {
   const sources =
     dailySources != null
       ? dailySources
       : [{ label: translate("usage.usage"), totalTokens: agg.totalTokens, daily: agg.daily || [], hourly: agg.hourly || [] }];
-  lastAggRender = { agg, opts: { metaText, plan, dailySources: sources } };
+  lastAggRender = { agg, opts: { metaText, plan, dailySources: sources, modelPerformance } };
   el("#usage-skeleton").hidden = true;
   el("#usage-results").hidden = false;
   el("#sum-equivalent").textContent = fmtUsd(agg.totalEquivalentUsd);
@@ -616,23 +670,7 @@ function renderAggregate(agg, { metaText, plan, dailySources }) {
   el("#sum-unpriced").textContent = translate("usage.tokens", agg.unpricedModels, fmtTokens(agg.unpricedTokens));
   el("#usage-meta").textContent = metaText || "";
 
-  const body = el("#usage-body");
-  body.replaceChildren();
-  for (const m of agg.models) {
-    const tr = document.createElement("tr");
-    const priceTag = m.priced
-      ? `<span class="tag">${escapeHtml(m.pricedAs)}</span>`
-      : `<span class="tag unpriced">${escapeHtml(translate("rawEvents.unpriced"))}</span>`;
-    tr.innerHTML = `
-      <td>${escapeHtml(m.model)} ${priceTag}</td>
-      ${tokenCostCell(m.inputTokens, m.inputUsd, m.priced)}
-      ${tokenCostCell(m.cacheReadTokens, m.cacheReadUsd, m.priced)}
-      ${tokenCostCell(m.cacheWriteTokens, m.cacheWriteUsd, m.priced)}
-      ${tokenCostCell(m.outputTokens, m.outputUsd, m.priced)}
-      <td class="num" title="${fmtInt(m.totalTokens)}">${fmtTokens(m.totalTokens)}</td>
-      <td class="num">${m.priced ? fmtUsd(m.equivalentUsd) : "—"}</td>`;
-    body.append(tr);
-  }
+  renderModelDetails(agg.models, modelPerformance);
   renderBreakdown(agg);
   renderCharts(agg, sources);
 }
@@ -1918,6 +1956,7 @@ function renderOverviewMerged() {
   const tail = translate("usage.ratioEquivalentCostInRangeTotalKnown", isHourlyMode() ? `${hourlyTail()}；` : "");
   const title = selection === "all" ? translate("usage.allSources") : isDeletedSelection() ? translate("usage.deletedAccounts") : translate("usage.selectedSources");
   renderAggregate(merged, {
+    modelPerformance: active.localKeys.includes("local") ? overviewResults.get("local")?.scan?.modelPerformance || {} : null,
     plan: { monthlyUsd: planUsd, equivalentUsd: merged.totalEquivalentUsd },
     metaText: translate("usage.combinedEquivalentCostsAtOfficialApiRates", title, rangeText(), sources.join(" + "), tail),
     dailySources: collectDailySources(),
@@ -2106,7 +2145,7 @@ async function loadOverview(force, seq) {
     if (deletedFailed) warns.push(translate("usage.deletedAccountsWithUnreadableUsage", deletedFailed));
     for (const key of localFailed) warns.push(translate("usage.scanFailed", LOCAL_SOURCES[key].mergedName));
     if (warns.length) setStatus("warn", () => translate("usage.seeTheTableAboveCachedDataIs", warns.join("；")));
-    else if (merged.models.length === 0) setStatus("warn", () => translate("usage.noUsageRecordsInThisDateRange"));
+    else if (merged.models.length === 0 && !Object.keys(lastAggRender?.opts.modelPerformance || {}).length) setStatus("warn", () => translate("usage.noUsageRecordsInThisDateRange"));
     else if (selection === "all" && !cursorAccounts.length && !deletedShown) {
       setStatus("", () => translate("usage.noOnlineUsageAccountsAddedTheOverview"));
     } else clearStatus();
@@ -2182,6 +2221,7 @@ function renderLocalScan(key, scan, at) {
   }
   const deviceNames = selectedDeviceIds().map(deviceLabel);
   renderAggregate(scan.aggregate, {
+    modelPerformance: codex ? scan.modelPerformance || {} : null,
     plan: { monthlyUsd: localPlanMonthlyUsd(key), equivalentUsd: scan.aggregate.totalEquivalentUsd },
     metaText: key === "local"
       ? translate("usage.sessionsWithUsageCostsAtCurrentRates", src.title, rangeText(),
@@ -2197,7 +2237,7 @@ function renderLocalScan(key, scan, at) {
     ],
   });
   markUpdated(at);
-  if (scan.aggregate.models.length === 0) {
+  if (scan.aggregate.models.length === 0 && !Object.keys(scan.modelPerformance || {}).length) {
     setStatus("warn", () => key === "local" ? src.emptyText : translate("usage.folder", src.emptyText, rootsText));
   }
 }
