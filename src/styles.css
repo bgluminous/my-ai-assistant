@@ -997,11 +997,34 @@ td.account-actions { white-space: nowrap; }
 
 /* 筛选工具栏：「统计对象」「时间跨度」两组上下排布，组间细分隔线；
    时间跨度行右侧放数据更新时间与刷新图标按钮 */
-.usage-toolbar { display: flex; flex-direction: column; gap: 12px; padding: 16px 20px; }
+.usage-toolbar {
+  display: flex; flex-direction: column; gap: 12px; padding: 16px 20px;
+}
 .usage-toolbar .toolbar-group { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+.usage-toolbar .usage-source-group { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; }
+.usage-source-heading { position: relative; padding-top: 7px; }
+.usage-sources-toggle {
+  position: absolute; inset: 100% auto auto 0; display: inline-flex; align-items: center; gap: 4px;
+  margin-top: 4px; padding: 3px 6px; border: 0; border-radius: 5px; white-space: nowrap;
+  font: inherit; font-size: 11px; color: var(--accent); background: var(--accent-soft); cursor: pointer;
+}
+.usage-sources-toggle::after {
+  content: ""; width: 5px; height: 5px; border: solid currentColor; border-width: 0 1.5px 1.5px 0;
+  transform: translateY(-1px) rotate(45deg);
+}
+.usage-sources-toggle[aria-expanded="true"]::after { transform: translateY(1px) rotate(225deg); }
 .usage-toolbar .toolbar-group + .toolbar-group { border-top: 1px solid var(--border); padding-top: 12px; }
 .toolbar-label { flex: none; font-size: 12px; font-weight: 600; letter-spacing: 0.02em; color: var(--muted); }
-.toolbar-side { display: inline-flex; align-items: center; gap: 10px; margin-left: auto; }
+.toolbar-side { display: flex; flex: 1 0 min(100%, 270px); align-items: center; justify-content: flex-end; gap: 8px; min-width: 0; }
+.toolbar-side > .icon-action { flex: none; margin-left: 0; }
+.usage-toolbar-meta { display: grid; align-content: center; flex: 1 1 0; min-width: 0; height: 32px; text-align: end; }
+.usage-toolbar-meta span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#usage-sync-inline { min-width: 0; line-height: 15px; }
+#usage-sync-inline:not([hidden]) + #usage-updated,
+.toolbar-side:has(.usage-sync-toggle[aria-expanded="true"]) #usage-sync-inline { display: none; }
+.toolbar-side:has(.usage-sync-toggle[aria-expanded="true"]) #usage-sync-inline + #usage-updated { display: block; }
+.usage-sync-action { font-size: 12px; font-weight: 550; color: var(--text); }
+.usage-sync-quantity { font-size: 11px; font-variant-numeric: tabular-nums; color: var(--muted); }
 
 /* 统计进行中：顶部悬浮提示 + 表格状态格，共用环形旋转指示 */
 .spinner {
@@ -1092,11 +1115,14 @@ td.account-actions { white-space: nowrap; }
 .span-tabs .seg { padding: 6px 16px; font-size: 12.5px; }
 
 /* 时间范围导航：上一个 / 下一个周期按钮夹着当前区间名称；自定义模式下为两个日期输入 + 查询 */
-.range-nav { display: inline-flex; align-items: center; gap: 2px; }
+.range-nav { display: inline-flex; align-items: center; gap: 2px; max-width: 100%; }
+.range-nav .icon-action { flex: none; }
 .range-nav .icon-action + .range-label { margin-left: 0; }
 .range-label {
-  min-width: 11em;
+  min-width: min(11em, 45vw);
   padding: 0 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
   text-align: center;
   font-size: 12.5px;
   font-weight: 600;
@@ -1104,7 +1130,7 @@ td.account-actions { white-space: nowrap; }
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
-.range-custom { display: inline-flex; align-items: center; gap: 8px; }
+.range-custom { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 8px; max-width: 100%; }
 .range-custom input[type="date"] {
   width: auto;
   background: var(--field-bg);
@@ -1118,9 +1144,14 @@ td.account-actions { white-space: nowrap; }
 .range-custom input[type="date"]:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--ring); }
 
 .chip-row { display: flex; flex-wrap: wrap; gap: 8px; max-width: 100%; }
-#usage-sources { flex: 1 1 20rem; min-width: 0; }
-.chip-device-name { min-width: 0; max-width: 22ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#usage-sources { min-width: 0; }
+.chip-device-name { min-width: 0; max-width: min(22ch, 100%); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #usage-sources .chip-select { max-width: 100%; }
+#usage-sources .chip-ident { min-width: 0; }
+#usage-sources .chip-source-name, #usage-sources .chip-sub {
+  max-width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#usage-sources .chip-select .tag { flex: none; }
 #usage-meta, #usage-overview .account-note { overflow-wrap: anywhere; }
 .chip-select {
   display: inline-flex;
@@ -1590,50 +1621,130 @@ input.price-input {
   .settings-save-note { max-width: 240px; }
 }
 
-/* GPT 同步三处共用状态条；只有上传具有可计算的百分比。 */
+/* Four checkpoints in one round. Counts belong to the current activity. */
 .sync-progress {
+  --sync-track: var(--border);
+  display: flex; flex-direction: column;
   border: 1px solid var(--border);
   border-radius: var(--radius);
   background: var(--surface);
-  padding: 14px 16px;
-  margin: 0 0 14px;
+  padding: 12px 16px;
   min-width: 0;
-  flex-shrink: 0;
 }
-.sync-progress[hidden], .sync-progress [hidden] { display: none !important; }
-.sync-progress-line { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; font-size: 12px; }
-.sync-progress-title { color: var(--text-strong); font-weight: 600; }
-.sync-progress-status { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
-.sync-progress-counts, .sync-progress-elapsed { color: var(--muted); font-variant-numeric: tabular-nums; }
-.sync-progress-percent { margin-left: auto; color: var(--accent); font-variant-numeric: tabular-nums; }
-.sync-progress-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); flex: none; }
-.sync-progress[data-state="running"] .sync-progress-dot {
-  background: transparent;
-  width: 11px; height: 11px;
-  border: 2px solid var(--border-strong); border-top-color: var(--accent);
-  animation: sync-progress-spin 1s linear infinite;
+.sync-progress-readout { min-height: 0; overflow-y: auto; overflow-wrap: anywhere; scrollbar-width: thin; }
+.sync-progress-readout:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: 3px; }
+.sync-progress-line { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+.sync-progress-title { color: var(--text-strong); font-size: 13px; font-weight: 650; }
+.sync-progress-counts, .sync-progress-elapsed, .sync-progress-details {
+  color: var(--muted); font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
 }
-.sync-progress[data-state="success"] .sync-progress-dot { background: var(--ok); }
-.sync-progress[data-state="error"] .sync-progress-dot { background: var(--bad); }
-.sync-progress-bar { display: block; width: 100%; height: 5px; margin-top: 11px; accent-color: var(--accent); border: 0; border-radius: 3px; overflow: hidden; }
-.sync-progress-bar::-webkit-progress-bar { background: var(--well); }
-.sync-progress-bar::-webkit-progress-value { background: var(--accent); border-radius: 3px; transition: width .18s ease; }
-.sync-progress-bar:indeterminate { background: var(--well); }
-.sync-progress-bar:indeterminate::-webkit-progress-bar {
-  background: linear-gradient(90deg, var(--well) 20%, var(--accent) 50%, var(--well) 80%);
-  background-size: 200% 100%; animation: sync-progress-slide 1.8s linear infinite;
+.sync-progress-counts { margin-top: 2px; font-size: 12px; }
+.sync-progress-elapsed { flex: none; font-size: 11px; }
+.sync-progress-rail { position: relative; flex: none; margin: 3px 0 9px; padding-bottom: 17px; }
+.sync-progress-track {
+  position: absolute; top: 5px; inset-inline: 8px; height: 6px;
+  border-radius: 999px; overflow: hidden; background: var(--sync-track);
 }
-.sync-progress-details, .sync-progress-error { margin: 9px 0 0; font-size: 11px; line-height: 1.65; overflow-wrap: anywhere; }
-.sync-progress-details { color: var(--muted); }
-.sync-progress-error { color: var(--bad); }
-.settings-panel > .sync-progress { margin-bottom: 0; background: var(--well); }
-.sync-progress-compact { margin: 8px 12px 12px; padding: 10px 12px; border-radius: 8px; }
-.sync-progress-compact .sync-progress-line { gap: 5px 8px; font-size: 11px; }
-.sync-progress-compact .sync-progress-error { max-height: 4.95em; overflow-y: auto; }
-@keyframes sync-progress-spin { to { transform: rotate(360deg); } }
-@keyframes sync-progress-slide { to { background-position: -200% 0; } }
+.sync-progress-fill {
+  display: block; width: 100%; height: 100%; border-radius: inherit;
+  background: var(--accent-gradient); transform-origin: left; transform: scaleX(var(--sync-fill, 0));
+}
+.sync-progress-rail.can-advance .sync-progress-fill { transition: transform 240ms ease-out; }
+.sync-progress-steps { position: relative; display: flex; justify-content: space-between; }
+.sync-step { position: relative; display: grid; place-items: center; width: 16px; height: 16px; }
+.sync-step-mark {
+  position: relative; display: grid; place-items: center; width: 10px; height: 10px;
+  border: 2px solid var(--border-strong); border-radius: 50%; background: var(--surface);
+}
+.sync-step-label { position: absolute; top: 18px; width: max-content; font-size: 11px; line-height: 15px; color: var(--muted); }
+.sync-step:first-child .sync-step-label { left: 0; }
+.sync-step:last-child .sync-step-label { right: 0; }
+.sync-step[data-state="past"] .sync-step-mark { border-color: var(--accent-strong); background: var(--accent-strong); }
+.sync-step[data-state="current"] .sync-step-mark {
+  width: 14px; height: 14px; border: 4px solid var(--accent-strong); box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.sync-step[data-state="current"] .sync-step-label { color: var(--text-strong); font-weight: 650; }
+.sync-progress-rail.waiting .sync-step[data-state="current"]::before {
+  content: ""; position: absolute; inset: -3px; border-radius: 50%; background: var(--ring);
+  animation: sync-breathe 1.8s ease-in-out infinite alternate;
+}
+.sync-progress[data-state="error"] .sync-step[data-state="current"] .sync-step-mark {
+  border-color: var(--bad); box-shadow: none;
+}
+.sync-progress[data-state="success"] .sync-step:last-child .sync-step-mark {
+  width: 16px; height: 16px; border: 0; background: var(--ok); box-shadow: none;
+}
+.sync-progress[data-state="success"] .sync-step:last-child .sync-step-mark::after {
+  content: ""; width: 7px; height: 4px; margin-top: -2px; transform: rotate(-45deg);
+  border: solid var(--well); border-width: 0 0 2px 2px;
+}
+.sync-progress-details, .sync-progress-error { margin: 5px 0 0; font-size: 11px; line-height: 1.5; }
+.sync-progress-error { color: var(--bad); overflow-wrap: anywhere; }
+/* 统计页的同一条轨道在按钮内显示，悬停或键盘聚焦时就地展开。 */
+.usage-sync-badge { position: relative; flex: none; }
+.usage-sync-toggle {
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  inline-size: 12em; height: 30px; padding: 0 8px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--surface); color: var(--muted); font: inherit; font-size: 12px; cursor: pointer;
+}
+.usage-sync-toggle:lang(zh) { inline-size: 10.5em; }
+.usage-sync-toggle:hover { background: var(--surface-2); border-color: var(--border-strong); color: var(--text-strong); }
+.usage-sync-toggle svg { width: 16px; height: 16px; flex: none; }
+.usage-sync-toggle .usage-sync-chevron { width: 10px; height: 10px; transition: transform 140ms ease; }
+.usage-sync-toggle[aria-expanded="true"] .usage-sync-chevron { transform: rotate(180deg); }
+.usage-sync-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.usage-sync-check { display: none; }
+.usage-sync-badge[data-state="success"] .usage-sync-check { display: block; }
+.usage-sync-badge[data-state="success"] .usage-sync-toggle > svg:first-child { color: var(--ok); }
+.usage-sync-badge[data-state="error"] .usage-sync-toggle { color: var(--bad); border-color: var(--bad); }
+.usage-sync-badge.show-rail .usage-sync-toggle { padding-bottom: 6px; }
+.usage-sync-badge[data-state="running"] .usage-sync-toggle { background: var(--accent-soft); color: var(--accent); border-color: var(--ring); }
+.usage-sync-flyout {
+  position: absolute; z-index: 20; top: 100%; left: var(--sync-card-left, auto);
+  width: min(352px, calc(100vw - 28px)); padding-top: 7px;
+}
+/* 透明内边距连接按钮与卡片，让指针移入详情时保持展开。 */
+.usage-sync-flyout.opens-above { top: auto; bottom: 100%; padding: 0 0 7px; }
+.usage-sync-flyout:not(.is-compact) .sync-progress {
+  max-height: var(--sync-card-room, calc(100vh - 16px)); overflow-y: auto;
+  padding: 14px 16px 12px; border-color: var(--border-strong); box-shadow: var(--shadow-md);
+  animation: sync-card-in 140ms ease-out;
+}
+.usage-sync-flyout:not(.is-compact) .sync-progress-readout { flex: none; overflow: visible; }
+.usage-sync-flyout:not(.is-compact) .sync-progress-details { margin-top: 8px; padding-top: 7px; border-top: 1px solid var(--border); }
+@keyframes sync-card-in { from { opacity: 0; } to { opacity: 1; } }
+.usage-sync-flyout.is-compact { inset: auto 7px 4px; width: auto; padding: 0; pointer-events: none; }
+.usage-sync-flyout.is-compact .sync-progress { display: contents; }
+.usage-sync-badge:not(.show-rail) > .is-compact,
+.usage-sync-flyout.is-compact .sync-progress-readout,
+.usage-sync-flyout.is-compact .sync-step-label { display: none; }
+.usage-sync-flyout.is-compact .sync-progress-rail { --sync-track: var(--border-strong); height: 4px; padding: 0; margin: 0; }
+.usage-sync-flyout.is-compact .sync-progress-track { top: 1px; inset-inline: 2px; height: 2px; }
+.usage-sync-flyout.is-compact .sync-step,
+.usage-sync-flyout.is-compact .sync-step .sync-step-mark { width: 4px; height: 4px; }
+.usage-sync-flyout.is-compact .sync-step .sync-step-mark { border: 0; box-shadow: none; background: var(--border-strong); }
+.usage-sync-flyout.is-compact .sync-step[data-state="past"] .sync-step-mark,
+.usage-sync-flyout.is-compact .sync-step[data-state="current"] .sync-step-mark { background: var(--accent-strong); }
+.is-compact .sync-progress[data-state="success"] .sync-step:last-child .sync-step-mark { width: 4px; height: 4px; background: var(--ok); }
+.usage-sync-flyout.is-compact .sync-step-mark::after { display: none; }
+.usage-sync-flyout.is-compact .sync-progress-rail.waiting .sync-step[data-state="current"]::before { inset: -2px; }
+.settings-sync-slot { position: relative; height: 146px; flex: none; }
+.settings-sync-slot > .sync-progress { position: absolute; inset: 0; background: var(--well); }
+.settings-sync-slot > [data-state="idle"] { justify-content: center; }
+.sync-progress-compact { padding: 2px 4px; border: 0; border-radius: 0; }
+.sync-progress-compact .sync-progress-title { font-size: 11.5px; }
+.sync-progress-compact .sync-progress-counts { font-size: 11px; }
+.sync-progress-compact[data-state="error"] .sync-progress-counts { margin: 0; line-height: 15px; }
+.sync-progress-compact .sync-progress-error {
+  margin: 0; line-height: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.sync-progress-compact .sync-progress-readout:focus .sync-progress-error { white-space: normal; }
+.sync-progress-compact .sync-progress-rail { margin: 3px 0 5px; padding-bottom: 0; }
+.sync-progress-compact .sync-step-label { display: none; }
+@keyframes sync-breathe { from { opacity: .25; } to { opacity: .8; } }
 @media (prefers-reduced-motion: reduce) {
-  .sync-progress *, .sync-progress-bar::-webkit-progress-bar { animation: none !important; transition: none !important; }
+  .sync-progress-rail.can-advance .sync-progress-fill { transition: none; }
+  .sync-progress-rail.waiting .sync-step[data-state="current"]::before { animation: none; opacity: .45; }
 }
 
 /* 同步设置内的搭建文档入口，窄窗口时按钮自动换行。 */

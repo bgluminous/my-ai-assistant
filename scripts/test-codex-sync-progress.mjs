@@ -54,18 +54,31 @@ async function fixture(initial = snapshot(1), delayed = null) {
   };
 }
 
-test("three surfaces use real upload progress and share one read without starting sync", async () => {
+const railOf = node => node.querySelector('[role="progressbar"]');
+function assertStep(node, step) {
+  const rail = railOf(node);
+  assert.equal(node.querySelectorAll('[role="progressbar"]').length, 1);
+  assert.equal(rail.hidden, false);
+  assert.equal(rail.getAttribute("aria-valuenow"), String(step));
+  const markers = [...rail.querySelectorAll(".sync-step")];
+  assert.equal(markers.length, 4);
+  assert.deepEqual(markers.map(marker => marker.dataset.state),
+    markers.map((_, i) => i + 1 < step ? "past" : i + 1 === step ? "current" : "next"));
+  assert.equal(rail.style.getPropertyValue("--sync-fill"), String((step - 1) / 3));
+}
+
+test("three surfaces share one status read and one track per surface", async () => {
   const f = await fixture();
   assert.deepEqual(f.calls, ["codex_usage_sync_status"]);
   for (const id of ["stats", "settings", "tray"]) {
     const n = f.node(id);
     assert.equal(n.hidden, false);
     assert.match(n.textContent, /500 \/ 2,300 条/);
-    assert.equal(n.querySelector("progress").getAttribute("value"), "21");
+    assertStep(n, 3);
   }
   f.send(snapshot(2, "downloading"));
   assert.match(f.node("stats").textContent, /800 条 · 2 页/);
-  assert.equal(f.node("stats").querySelector("progress").hasAttribute("value"), false);
+  assertStep(f.node("stats"), 3);
   assert.equal(f.calls.length, 1);
 });
 
@@ -81,6 +94,8 @@ test("late query and out of order events cannot overwrite newer progress", async
   const late = f.document.createElement("div");
   f.api.mountSyncProgress(late);
   assert.match(late.textContent, /正在下载/);
+  assertStep(late, 3);
+  assert.equal(railOf(late).classList.contains("can-advance"), false);
   await tick();
   assert.match(late.textContent, /正在下载/);
 });
@@ -92,6 +107,7 @@ test("success collapses only in tray after five seconds and reopening does not e
   f.send(done);
   for (const id of ["stats", "settings", "tray"]) {
     assert.equal(f.node(id).querySelector(".sync-progress-title").textContent, "GPT 同步完成");
+    assertStep(f.node(id), 4);
   }
   f.advance(4999);
   assert.equal(f.node("tray").hidden, false);
@@ -110,7 +126,8 @@ test("failures persist with committed counts; new configuration hides unconfigur
   assert.equal(f.node("tray").hidden, false);
   assert.match(f.node("tray").textContent, /账户已停用/);
   assert.match(f.node("stats").textContent, /已上传 500 条/);
-  assert.equal(f.node("tray").querySelector("progress").hidden, true);
+  assertStep(f.node("tray"), 3);
+  assert.equal(railOf(f.node("tray")).classList.contains("waiting"), false);
   f.send({ sequence: 3, state: "disabled", pendingRecords: 0, progress: null, error: null });
   assert.equal(f.node("stats").hidden, true);
   assert.equal(f.node("tray").hidden, true);
@@ -120,62 +137,101 @@ test("failures persist with committed counts; new configuration hides unconfigur
   assert.equal(f.node("stats").hidden, true);
 });
 
-test("zero uploads and early phases never claim an overall percentage", async () => {
-  const f = await fixture();
-  for (const phase of ["waiting", "scanning", "storing", "connecting", "recovering", "uploading"]) {
-    const s = snapshot(2, phase);
+test("historical download, uploads, recovery and optional streams stay at the same checkpoint", async () => {
+  const f = await fixture(snapshot(1, "waiting"));
+  const node = f.node("stats"), rail = railOf(node);
+  let sequence = 1;
+  for (const [phase, step] of [
+    ["scanning", 1], ["storing", 2], ["connecting", 3], ["downloading", 3],
+    ["uploading", 3], ["downloading", 3], ["serviceTiers", 3], ["modelPerformance", 3],
+    ["recovering", 3], ["connecting", 3], ["uploading", 3],
+  ]) {
+    const s = snapshot(++sequence, phase);
     s.progress.uploadTotal = 0;
     s.progress.uploadedRecords = 0;
     f.send(s);
-    assert.equal(f.node("stats").querySelector("progress").hasAttribute("value"), false);
-    assert.equal(f.node("stats").querySelector(".sync-progress-percent").hidden, true);
+    assert.equal(railOf(node), rail);
+    assertStep(node, step);
+    assert.doesNotMatch(node.textContent, /%/);
   }
+  const next = snapshot(++sequence, "waiting");
+  next.progress.roundId++;
+  f.send(next);
+  assertStep(node, 1);
+  assert.equal(rail.classList.contains("can-advance"), false);
+  f.send(snapshot(++sequence, "completed", { state: "idle" }));
+  assertStep(node, 1);
 });
 
 test("sample downloads count three saved pages on all surfaces and fall back on older servers", async () => {
   const f = await fixture();
-  for (const [page, done, percent] of [[1, 500, 41], [2, 1000, 83], [3, 1203, 100]]) {
+  for (const [page, done] of [[1, 500], [2, 1000], [3, 1203]]) {
     const s = snapshot(page + 1, "modelPerformance");
     s.progress.detail = { kind: "download", stream: "modelOutputSpeed", received: done, processed: done, total: 1203, pages: page };
     f.send(s);
     for (const id of ["stats", "settings", "tray"]) {
       const n = f.node(id);
       assert.match(n.textContent, /下载模型输出速度样本/);
-      assert.equal(n.querySelector("progress").getAttribute("value"), String(percent));
-      assert.equal(n.querySelector(".sync-progress-percent").hidden, false);
+      assert.ok(n.textContent.includes(done.toLocaleString("zh-CN") + " / 1,203 条"));
+      assertStep(n, 3);
     }
   }
   const legacy = snapshot(5, "modelPerformance");
   legacy.progress.detail = { kind: "download", stream: "performance", received: 500, pages: 1, total: null };
   f.send(legacy);
   assert.match(f.node("stats").textContent, /下载模型性能样本.*500 条 · 1 页/s);
-  assert.equal(f.node("stats").querySelector("progress").hasAttribute("value"), false);
+  assertStep(f.node("stats"), 3);
   const failure = { ...legacy, sequence: 6, state: "error", error: "sync_network",
     progress: { ...legacy.progress, phase: "failed" } };
   f.send(failure);
   assert.match(f.node("stats").textContent, /模型性能样本 · 已保存 500 条 · 1 页/);
+  assert.equal(f.node("tray").querySelector(".sync-progress-counts").textContent, "已保存 500 条 · 1 页");
+  const trayError = f.node("tray").querySelector(".sync-progress-error");
+  assert.equal(trayError.title, trayError.textContent);
   const filtered = snapshot(7, "downloading");
   filtered.progress.detail = { kind: "download", stream: "usage", received: 0, processed: 500, total: 1000, pages: 1 };
   f.send(filtered);
   assert.match(f.node("stats").textContent, /已处理 500 \/ 1,000 个变更 · 已下载 0 条/);
-  assert.equal(f.node("stats").querySelector("progress").getAttribute("value"), "50");
+  assertStep(f.node("stats"), 3);
+  assert.match(f.node("tray").textContent, /变更 500 \/ 1,000 · 已收 0 条/);
 });
 
-test("file, feedback and tier phases show their own units and reset between activities", async () => {
-  const f = await fixture();
-  for (const [phase, detail, wording, percent] of [
-    ["scanning", { kind: "discovering", done: 8 }, /已发现 8 个文件/, null],
-    ["scanning", { kind: "files", done: 3, total: 8 }, /3 \/ 8 个文件/, "37"],
-    ["scanning", { kind: "feedback", done: 1, total: 4 }, /1 \/ 4 个会话/, "25"],
-    ["storing", { kind: "files", done: 6, total: 8 }, /6 \/ 8 个文件/, "75"],
-    ["serviceTiers", { kind: "upload", stream: "tierSamples", done: 500, total: 700 }, /上传档位采样/, "71"],
-    ["serviceTiers", { kind: "download", stream: "serviceTiers", received: 0, pages: 1, processed: 0, total: 0 }, /已是最新/, null],
+test("files, feedback and tiers keep their units while moving through the three working stages", async () => {
+  const f = await fixture(snapshot(1, "waiting"));
+  let sequence = 1;
+  for (const [phase, detail, wording, step] of [
+    ["scanning", { kind: "discovering", done: 8 }, /已发现 8 个文件/, 1],
+    ["scanning", { kind: "files", done: 3, total: 8 }, /已扫描 3 \/ 8 个文件/, 1],
+    ["scanning", { kind: "feedback", done: 1, total: 4 }, /1 \/ 4 个会话/, 1],
+    ["storing", { kind: "files", done: 6, total: 8 }, /已处理 6 \/ 8 个文件/, 2],
+    ["serviceTiers", { kind: "upload", stream: "tierSamples", done: 500, total: 700 }, /上传档位采样/, 3],
+    ["serviceTiers", { kind: "download", stream: "serviceTiers", received: 0, pages: 1, processed: 0, total: 0 }, /已是最新/, 3],
   ]) {
-    const s = snapshot(2, phase);
+    const s = snapshot(++sequence, phase);
     s.progress.detail = detail;
     f.send(s);
     assert.match(f.node("stats").textContent, wording);
-    assert.equal(f.node("stats").querySelector("progress").getAttribute("value"), percent);
+    assertStep(f.node("stats"), step);
+  }
+});
+
+test("a reopened window restores the interrupted phase and supports older terminal snapshots", async () => {
+  const failure = snapshot(4, "failed", { state: "error", error: "sync_network" });
+  failure.progress.detail = { kind: "upload", stream: "tierSamples", done: 45, total: 90 };
+  const transfer = await fixture(failure);
+  assertStep(transfer.node("tray"), 3);
+  assert.equal(transfer.node("tray").querySelector(".sync-progress-counts").textContent, "已确认上传 45 条");
+  assert.match(transfer.node("settings").textContent, /档位采样 · 已确认上传 45 条/);
+  failure.progress.detail = { kind: "files", done: 5, total: 9 };
+  const files = await fixture(failure);
+  assert.equal(railOf(files.node("settings")).hidden, true);
+  assert.match(files.node("settings").textContent, /已处理 5 \/ 9 个文件/);
+  for (const [failedDuring, step] of [["scanning", 1], ["storing", 2], ["connecting", 3]]) {
+    const s = snapshot(1, "failed", { state: "error", error: "sync_task_failed" });
+    s.progress.failedDuring = failedDuring;
+    s.progress.detail = failedDuring === "connecting" ? null : { kind: "files", done: 5, total: 9 };
+    const reopened = await fixture(s);
+    assertStep(reopened.node("tray"), step);
   }
 });
 

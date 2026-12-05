@@ -211,6 +211,7 @@ fn terminal_counts_survive_and_old_rounds_cannot_overwrite_new_progress() {
     r.record_result(&Err("sync_network".into()));
     let failed = r.progress.as_ref().unwrap();
     assert_eq!(failed.phase, SyncPhase::Failed);
+    assert_eq!(serde_json::to_value(failed).unwrap()["failedDuring"], "uploading");
     assert_eq!(failed.uploaded_records, 500);
     assert!(failed.finished_at.is_some());
     let sequence = r.sequence;
@@ -248,6 +249,7 @@ fn terminal_counts_survive_and_old_rounds_cannot_overwrite_new_progress() {
     assert_eq!(r.progress.as_ref().unwrap().phase, SyncPhase::Completed);
     let json = serde_json::to_value(r.progress.as_ref().unwrap()).unwrap();
     assert!(json.get("roundId").is_some() && json.get("uploadedRecords").is_some());
+    assert!(json.get("failedDuring").is_none());
 }
 
 /// Synthetic HTTP pages begin at the saved offset, just as the real opaque cursor does.

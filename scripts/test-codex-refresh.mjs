@@ -163,6 +163,27 @@ async function fixture(name, { sync, ipc, accounts = [], globalMinutes = 0, sync
   };
 }
 
+test("source filters fold after two rows, keep selections and expand without loading data", async () => {
+  const f = await fixture("usage");
+  const group = f.el("#usage-sources"), toggle = f.el("#usage-sources-toggle");
+  group.clientWidth = 600;
+  const chips = [0, 0, 40, 40, 80, 80].map((top, index) => ({
+    offsetTop: top, getAttribute: () => index === 5 ? "true" : "false",
+  }));
+  group.append(...chips);
+  await f.windowEvent("resize");
+  assert.equal(toggle.textContent, "+1");
+  assert.ok(chips[4].hidden && !chips[5].hidden);
+  toggle.click();
+  assert.ok(chips.every(chip => !chip.hidden));
+  toggle.click();
+  assert.ok(chips[4].hidden);
+  for (const chip of chips) chip.offsetTop = 0;
+  await f.windowEvent("resize");
+  assert.ok(toggle.hidden && chips.every(chip => !chip.hidden));
+  assert.deepEqual(f.calls, []);
+});
+
 test("global timer runs once without accounts, changes period and stops including delayed startup", async () => {
   const f = await fixture("accounts", { globalMinutes: 5 });
   await f.api.loadInitial();

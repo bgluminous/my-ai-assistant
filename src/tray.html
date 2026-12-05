@@ -36,18 +36,23 @@
         overflow: hidden;
       }
       .tray-head {
-        display: flex;
+        display: grid;
+        grid-template-columns: auto minmax(0, 1fr) auto;
         align-items: center;
-        justify-content: space-between;
         gap: 10px;
-        padding: 11px 14px;
+        padding: 5px 14px;
         border-bottom: 1px solid var(--border);
         flex-shrink: 0;
       }
       .tray-title { font-size: 13.5px; font-weight: 650; color: var(--text-strong); }
       .tray-tools { display: flex; gap: 6px; }
+      /* 为进度条和四行文字预留空间，标题换行或进度收起时标签栏保持原位。 */
+      .tray-sync-slot { position: relative; height: 7.5em; min-width: 0; }
+      #tray-sync-progress { position: absolute; inset: 0; }
+      #tray-sync-progress .sync-progress-line { flex-wrap: wrap; row-gap: 0; }
       /* 总览与混排账户列表共用面板。 */
       .tray-tabs {
+        position: relative;
         display: flex;
         gap: 2px;
         padding: 0 8px;
@@ -168,7 +173,7 @@
       }
       .tray-ov-updated::before { content: "·"; margin-right: 8px; }
       /* 进行中胶囊沿用主窗口样式，但避开顶部标题栏与 tab 栏，缩小一号 */
-      .tray-panel .loading-float { top: 86px; padding: 6px 12px 6px 10px; font-size: 12px; }
+      .tray-panel .loading-float { position: absolute; top: calc(100% + 5px); padding: 6px 12px 6px 10px; font-size: 12px; }
       .tray-panel .loading-float .spinner { width: 12px; height: 12px; }
       /* 统计日导航：前一天 / 后一天箭头夹着日期文字，按钮复用标题栏图标按钮尺寸 */
       .tray-day { display: inline-flex; align-items: center; gap: 2px; flex-shrink: 0; }
@@ -347,6 +352,7 @@
     <div class="tray-panel">
       <div class="tray-head">
         <span class="tray-title" data-i18n="tray.accounts"></span>
+        <div class="tray-sync-slot"><div id="tray-sync-progress" hidden></div></div>
         <div class="tray-tools">
           <button id="tray-add" class="icon-action" type="button" hidden data-i18n-title="accounts.add" data-i18n-aria-label="accounts.add">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
@@ -363,6 +369,9 @@
       <div class="tray-tabs">
         <button type="button" class="tray-tab active" data-tab="overview" data-i18n="tray.overview"></button>
         <button type="button" class="tray-tab" data-tab="accounts" data-i18n="tray.accounts"></button>
+        <div id="tray-ov-loading" class="loading-float" role="status" hidden>
+          <span class="spinner" aria-hidden="true"></span><span id="tray-ov-loading-text" data-i18n="usage.calculating"></span>
+        </div>
       </div>
       <div id="tray-list" class="tray-list"></div>
       <div id="tray-overview" class="tray-overview" hidden>
@@ -386,12 +395,7 @@
           <div class="tray-empty" data-i18n="tray.calculatingTodaySUsage"></div>
         </div>
       </div>
-      <div id="tray-sync-progress" hidden></div>
       <p id="tray-status" class="tray-status" hidden></p>
-      <!-- 总览进行中提示：与主窗口统计页同款的悬浮胶囊，位于 tab 栏下方居中，由 syncOverviewLoading 显隐 -->
-      <div id="tray-ov-loading" class="loading-float" role="status" hidden>
-        <span class="spinner" aria-hidden="true"></span><span id="tray-ov-loading-text" data-i18n="usage.calculating"></span>
-      </div>
     </div>
     <!-- 切换账户弹窗：确认 / 分步进度 / 结果三个阶段复用同一张卡片 -->
     <div id="tray-modal" hidden>

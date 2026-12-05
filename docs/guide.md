@@ -162,10 +162,18 @@ Choose **Quit** from the tray menu to exit.
   speed receive each response’s output token count and estimated generation time. Use **Copy
   prompt** on the same page for instructions to host a compatible server.
 
-  - Usage, sync settings and the tray show the current stage. Uploads count confirmed items.
-    Downloads update after each saved page. Compatible servers also report the percentage
-    for this pass. When filtering local usage, processed changes include skipped records.
-    The downloaded count covers records received and excludes device updates.
+  - On the Usage page, sources have the full row. Use the plus count under **Usage source** to
+    expand options beyond two rows. Selected options stay visible. When sync is enabled, the button
+    next to **Refresh** shows its idle status or the current stage. The action and counts appear
+    alongside it during a sync. Hover over the status button to see the full track and the last
+    successful sync. You can move into the card to read it. Move away or press Esc to dismiss it.
+    You can also focus the button with Tab or tap it on a touchscreen.
+    The same track in sync settings and the tray follows **Collect locally**, **Save locally**,
+    **Sync devices** and **Complete**. Uploads, downloads and reconnection share **Sync devices**.
+    Uploads count confirmed records. Downloads update after each saved page, showing processed and
+    total counts when available, or saved records and pages on older servers. When local usage is
+    filtered, processed changes include skipped records. Only received records count as downloaded.
+    The tray hides the progress display five seconds after a successful sync.
 
   - If the sync account is disabled, automatic sync pauses. After the administrator re-enables the
     account, select **Refresh** on the **Usage** page to resume syncing.

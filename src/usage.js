@@ -1256,6 +1256,53 @@ function renderChartsInner(agg, dailySources) {
 
 /* ---------- 数据源选择（chips） ---------- */
 
+let allSourcesExpanded = false;
+
+function fitSourceRows() {
+  const group = el("#usage-sources");
+  if (!group.clientWidth) return;
+  const toggle = el("#usage-sources-toggle");
+  const chips = [...group.children];
+  // 先按当前宽度和语言测量自然换行，已选对象始终可见。
+  for (const chip of chips) chip.hidden = false;
+  const firstTop = chips[0]?.offsetTop;
+  const second = chips.find(chip => chip.offsetTop > firstTop);
+  const extra = second ? chips.filter(chip => chip.offsetTop > second.offsetTop
+    && chip.getAttribute("aria-pressed") !== "true") : [];
+  const focusedToggle = document.activeElement === toggle;
+  const moveFocus = !allSourcesExpanded && extra.includes(document.activeElement);
+  for (const chip of extra) chip.hidden = !allSourcesExpanded;
+  toggle.hidden = !extra.length;
+  toggle.setAttribute("aria-expanded", String(allSourcesExpanded));
+  if (extra.length) {
+    const count = extra.length.toLocaleString(locale());
+    toggle.textContent = allSourcesExpanded ? translate("usage.collapseSources") : "+" + count;
+    toggle.title = allSourcesExpanded ? translate("usage.collapseSources") : translate("usage.showMoreSources", count);
+    toggle.setAttribute("aria-label", toggle.title);
+    if (moveFocus) toggle.focus({ preventScroll: true });
+  } else if (focusedToggle) {
+    (chips.find(chip => chip.getAttribute("aria-pressed") === "true") || chips[0])?.focus({ preventScroll: true });
+  }
+}
+
+function initSourceDisclosure() {
+  el("#usage-sources-toggle").addEventListener("click", () => {
+    allSourcesExpanded = !allSourcesExpanded;
+    fitSourceRows();
+  });
+  if (typeof ResizeObserver === "function") {
+    let lastWidth = -1;
+    new ResizeObserver(([entry]) => {
+      const width = entry.contentRect.width;
+      if (width === lastWidth) return;
+      lastWidth = width;
+      fitSourceRows();
+    }).observe(el("#usage-sources"));
+  } else {
+    window.addEventListener("resize", fitSourceRows);
+  }
+}
+
 /**
  * 重建统计对象 chip 行，并清理已失效的选中项（账户已删除 / 已删除记录已清空），
  * 随后按 selectedKeys 重新推导 selection。多选：点击切换选中，「全部总览」= 全选（空集）。
@@ -1291,10 +1338,13 @@ function rebuildChips() {
   // 已删除账户保留的统计数据：有记录时在末尾给一个「已删除」chip，作为一个整体项参与选择
   if (deletedRecords.length) chips.push({ value: DELETED_SELECTION, label: translate("usage.deleted"), sub: "", kind: "cursor" });
 
-  el("#usage-sources").replaceChildren(
+  const group = el("#usage-sources");
+  const focusedValue = document.activeElement?.parentElement === group ? document.activeElement.value : null;
+  group.replaceChildren(
     ...chips.map((c) => {
       const btn = document.createElement("button");
       btn.type = "button";
+      btn.value = c.value;
       const active = c.value === "all" ? selection === "all" : selectedKeys.has(c.value);
       btn.className = `chip-select${c.sub ? " has-sub" : ""}${active ? " active" : ""}`;
       btn.setAttribute("aria-pressed", active ? "true" : "false");
@@ -1305,11 +1355,9 @@ function rebuildChips() {
         btn.append(tag);
       }
       const label = document.createElement("span");
+      label.className = isDeviceKey(c.value) ? "chip-device-name" : "chip-source-name";
       label.textContent = c.label;
-      if (isDeviceKey(c.value)) {
-        label.className = "chip-device-name";
-        btn.title = [c.label, c.sub].filter(Boolean).join(" · ");
-      }
+      if (c.kind) btn.title = [c.label, c.sub].filter(Boolean).join(" · ");
       if (c.sub) {
         const ident = document.createElement("span");
         ident.className = "chip-ident";
@@ -1326,6 +1374,11 @@ function rebuildChips() {
     })
   );
   el("#usage-codex-clear").hidden = !codexDevices || selection !== "local" || selectedDeviceIds().length !== 1;
+  fitSourceRows();
+  if (focusedValue) {
+    const replacement = [...group.children].find(chip => chip.value === focusedValue) || group.firstElementChild;
+    (replacement.hidden ? el("#usage-sources-toggle") : replacement).focus({ preventScroll: true });
+  }
 }
 
 function applyVisibility() {
@@ -2686,6 +2739,7 @@ function applyCustomRange() {
 }
 
 export function initUsage() {
+  initSourceDisclosure();
   window.addEventListener("uilanguagechange", () => {
     rebuildChips();
     el("#usage-range-label").textContent = rangeText();
@@ -2874,6 +2928,7 @@ export function initUsage() {
   window.addEventListener("panelshown", (event) => {
     panelVisible = !!(event.detail && event.detail.id === "usage-panel");
     if (!panelVisible) return;
+    fitSourceRows();
     scheduleUsageChartResize();
     if (loading) return;
     // 隐藏期间后台预取 / 托盘写过缓存：先静默换上新数据，再按常规新鲜度决定是否重新加载

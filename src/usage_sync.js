@@ -55,8 +55,115 @@ async function action(task) {
     await refreshSyncStatus();
   }
 }
+
+function bindSyncHover(badge, button, content) {
+  const flyout = content.parentElement;
+  let open = false;
+  let hovered = false;
+  function setOpen(next) {
+    if (next === open || (next && badge.hidden)) return;
+    open = next;
+    flyout.classList.toggle("is-compact", !open);
+    button.setAttribute("aria-expanded", String(open));
+    if (open) {
+      button.setAttribute("aria-describedby", "usage-sync-readout");
+      position();
+    } else {
+      button.removeAttribute("aria-describedby");
+    }
+  }
+  function position() {
+    if (!open) return;
+    const anchor = badge.getBoundingClientRect();
+    const viewport = document.documentElement;
+    if (!anchor.width || anchor.bottom <= 0 || anchor.top >= viewport.clientHeight) {
+      setOpen(false);
+      return;
+    }
+    const margin = 8, width = flyout.offsetWidth;
+    const left = Math.max(margin, Math.min(anchor.right - width, viewport.clientWidth - width - margin));
+    flyout.style.setProperty("--sync-card-left", (left - anchor.left) + "px");
+    const below = viewport.clientHeight - anchor.bottom - margin, above = anchor.top - margin;
+    const gap = flyout.offsetHeight - content.offsetHeight;
+    const needed = content.scrollHeight + content.offsetHeight - content.clientHeight + gap;
+    const flip = below < needed && above > below;
+    flyout.classList.toggle("opens-above", flip);
+    flyout.style.setProperty("--sync-card-room", Math.max(0, (flip ? above : below) - gap) + "px");
+  }
+  const close = () => setOpen(false);
+  badge.addEventListener("pointerenter", event => {
+    hovered = event.pointerType !== "touch";
+    if (hovered) setOpen(true);
+  });
+  badge.addEventListener("pointerleave", event => {
+    if (event.pointerType === "touch") return;
+    hovered = false;
+    const focused = document.activeElement;
+    if (!badge.contains(focused) || !focused.matches(":focus-visible")) close();
+  });
+  badge.addEventListener("focusin", event => {
+    if (event.target.matches(":focus-visible")) setOpen(true);
+  });
+  badge.addEventListener("focusout", event => {
+    if (!badge.contains(event.relatedTarget) && (event.relatedTarget || !hovered)) close();
+  });
+  button.addEventListener("click", () => setOpen(hovered || !open));
+  document.addEventListener("pointerdown", event => {
+    if (open && !badge.contains(event.target)) close();
+  });
+  document.addEventListener("keydown", event => {
+    if (open && event.key === "Escape") {
+      if (flyout.contains(document.activeElement)) button.focus({ preventScroll: true });
+      close();
+    }
+  });
+  window.addEventListener("resize", position);
+  document.addEventListener("scroll", position, { capture: true, passive: true });
+  window.addEventListener("blur", close);
+  window.addEventListener("panelshown", event => { if (event.detail.id !== "usage-panel") close(); });
+  return { close, position };
+}
+
+function initUsageSyncStatus() {
+  const badge = el("#usage-sync-badge"), button = el("#usage-sync-toggle");
+  const label = button.querySelector(".usage-sync-label");
+  const inline = el("#usage-sync-inline"), inlineAction = inline.querySelector(".usage-sync-action");
+  const quantity = inline.querySelector(".usage-sync-quantity");
+  const content = el("#usage-sync-summary");
+  const hover = bindSyncHover(badge, button, content);
+  const captions = {
+    idle: "syncProgress.toolbarReady", success: "syncProgress.toolbarSynced",
+    error: "syncProgress.toolbarFailed", running: "syncProgress.gptSyncing",
+  };
+  mountSyncProgress(content, { onView(view, state, stageLabel) {
+    if (view.hidden && badge.contains(document.activeElement)) el("#usage-refresh").focus({ preventScroll: true });
+    badge.hidden = view.hidden;
+    inline.hidden = view.hidden || !(view.running || view.tone === "error" || view.remaining > 0);
+    if (!inline.hidden) {
+      const message = view.error || view.title;
+      if (inlineAction.textContent !== message) inlineAction.textContent = message;
+      if (quantity.textContent !== view.counts) quantity.textContent = view.counts;
+      quantity.hidden = !view.counts;
+      inline.title = [message, view.counts].filter(Boolean).join("\n");
+    }
+    if (view.hidden) {
+      hover.close();
+      return;
+    }
+    const key = state === "paused" ? "syncProgress.toolbarPaused"
+      : state === "unavailable" ? "syncProgress.toolbarUnavailable" : captions[view.tone];
+    const caption = view.running && stageLabel ? stageLabel : translate(key);
+    badge.dataset.state = view.tone;
+    badge.classList.toggle("show-rail", view.running || view.remaining > 0);
+    if (label.textContent !== caption) label.textContent = caption;
+    button.setAttribute("aria-label", translate("syncProgress.openDetails", caption));
+    hover.position();
+  } });
+  content.querySelector(".sync-progress-readout").id = "usage-sync-readout";
+}
+
 export function initSyncSettings() {
-  mountSyncProgress(el("#usage-sync-summary"));
+  initUsageSyncStatus();
   mountSyncProgress(el("#gpt-sync-progress"), { showDisabled: true });
   el("#gpt-sync-copy-prompt").addEventListener("click", async () => {
     try {

@@ -82,6 +82,10 @@ function providerRefreshing(kind) {
     || accounts.some(account => account.kind === kind && isRefreshing(account.id));
 }
 
+function refreshButtonDisabled(kind) {
+  return switching || importing || providerRefreshing(kind);
+}
+
 function anyAccountRefreshing() {
   return scheduledProviders.size > 0 || groupRefreshing.size > 0 || refreshingIds.size > 0 || remoteRefreshingIds.size > 0;
 }
@@ -580,8 +584,9 @@ function accountRow(account) {
   const actionsCell = document.createElement("td");
   actionsCell.className = "account-actions";
   const refreshBtn = iconAction("refresh", busy ? translate("accounts.refreshing") : translate("usage.refresh"));
+  refreshBtn.dataset.refreshKind = account.kind;
   refreshBtn.classList.toggle("busy", busy);
-  refreshBtn.disabled = busy || providerRefreshing(account.kind) || switching || importing;
+  refreshBtn.disabled = refreshButtonDisabled(account.kind);
   refreshBtn.addEventListener("click", () => { void refreshOne(account.id); });
   const editBtn = iconAction("edit", translate("accounts.edit"));
   editBtn.disabled = busy || switching;
@@ -664,9 +669,15 @@ function render() {
 function updateRow(id) {
   if (rowOrder && !rowOrder.canRender()) return;
   const account = accounts.find(item => item.id === id);
-  const old = el("#accounts-body").querySelector('tr[data-id="' + CSS.escape(id) + '"]');
+  const body = el("#accounts-body");
+  const old = body.querySelector('tr[data-id="' + CSS.escape(id) + '"]');
   if (!old || !account) { render(); return; }
   old.replaceWith(accountRow(account));
+  // 刷新按钮由同供应商的账户共同占用，局部更新也要同步其他行的按钮。
+  const disabled = refreshButtonDisabled(account.kind);
+  for (const button of body.querySelectorAll(`[data-refresh-kind="${CSS.escape(account.kind)}"]`)) {
+    button.disabled = disabled;
+  }
   if (!quotaIntroPlayed && document.querySelector(".quota-bar")) quotaIntroPlayed = true;
   updateAccountCount();
   updateHeadingActions();

@@ -208,6 +208,8 @@ pub enum SyncPhase {
 pub struct SyncProgress {
     pub round_id: u64,
     pub phase: SyncPhase,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed_during: Option<SyncPhase>,
     pub uploaded_records: usize,
     pub upload_total: Option<usize>,
     pub downloaded_records: usize,
@@ -251,6 +253,7 @@ impl Runtime {
         self.progress = Some(SyncProgress {
             round_id: self.round_id,
             phase: SyncPhase::Waiting,
+            failed_during: None,
             uploaded_records: 0,
             upload_total: None,
             downloaded_records: 0,
@@ -346,6 +349,7 @@ impl Runtime {
         self.running_store = None;
         self.sequence += 1;
         if let Some(p) = self.progress.as_mut() {
+            p.failed_during = result.is_err().then_some(p.phase);
             p.phase = if result.is_ok() {
                 SyncPhase::Completed
             } else {

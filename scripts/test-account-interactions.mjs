@@ -121,12 +121,15 @@ function accountBackend() {
     id: "id" + i, kind, token: "fixture", note: "账户" + i,
   }));
   const state = { accounts, intervalMinutes: 0, accountOrder: ["id2", "id1", "id0"], orderRevision: 1 };
-  const listeners = [];
+  const listeners = new Map();
   const events = { async listen(name, callback) {
-    if (name === "accounts-changed") listeners.push(callback);
-    return () => {};
+    if (!listeners.has(name)) listeners.set(name, new Set());
+    listeners.get(name).add(callback);
+    return () => listeners.get(name).delete(callback);
   } };
-  const broadcast = () => { for (const fn of listeners) fn({ payload: structuredClone(state) }); };
+  const broadcast = (name = "accounts-changed", payload = state) => {
+    for (const fn of listeners.get(name) || []) fn({ payload: structuredClone(payload) });
+  };
   return { state, broadcast, events, async invoke(cmd, args) {
     if (cmd === "accounts_list") return structuredClone(state);
     if (cmd === "accounts_move") {
@@ -394,6 +397,59 @@ test("legacy card preferences reach the backend when the account list first open
   await f.api.loadAccountList();
   assert.equal(f.calls[0].cmd, "accounts_list");
   assert.deepEqual([...f.calls[0].args.legacyGroups], ["opencode","cursor","claude","codex"]);
+});
+
+function rowRefreshButton(f, id) {
+  const row = f.document.querySelector(`#accounts-body tr[data-id="${id}"]`);
+  return row.querySelector('button[aria-label="刷新"], button[aria-label="刷新中…"]');
+}
+
+test("an idle ChatGPT Plus account can refresh after a peer succeeds or fails during a list update", async () => {
+  for (const succeeds of [true, false]) {
+    const backend = accountBackend();
+    const [pro, openCode, plus] = backend.state.accounts;
+    Object.assign(pro, { kind: "codex", status: { alive: true, plan: "pro" } });
+    Object.assign(plus, { kind: "codex", status: {
+      alive: true, plan: "plus", windows: [{ label: "5 小时", usedPercent: 100 }],
+    } });
+    backend.state.accountOrder = [pro.id, plus.id, openCode.id];
+    const pending = deferred();
+    const f = await accountWindow({ ...backend, invoke: (cmd, args) =>
+      cmd === "account_refresh" && args.id === pro.id ? pending.promise : backend.invoke(cmd, args) });
+
+    rowRefreshButton(f, pro.id).click();
+    openCode.note = "Updated elsewhere";
+    backend.broadcast();
+    f.advance(150);
+    assert.equal(rowRefreshButton(f, plus.id).disabled, true);
+    assert.equal(rowRefreshButton(f, openCode.id).disabled, false);
+
+    if (succeeds) pending.resolve(pro);
+    else pending.reject(new Error("offline"));
+    await tick();
+    assert.equal(f.document.querySelector("#accounts-body button.busy"), null);
+    assert.equal(f.document.querySelector("#accounts-refresh").disabled, false);
+    assert.equal(rowRefreshButton(f, plus.id).disabled, false);
+    rowRefreshButton(f, plus.id).click();
+    await tick();
+    assert.deepEqual(f.calls.filter(call => call.cmd === "account_refresh").map(call => call.args.id), [pro.id, plus.id]);
+  }
+});
+
+test("overlapping cross-window refreshes release peer buttons when the provider becomes idle", async () => {
+  const backend = accountBackend();
+  const f = await accountWindow(backend);
+  const refreshing = (id, active) => backend.broadcast("account-refreshing", { id, active });
+  refreshing("id0", true);
+  assert.equal(rowRefreshButton(f, "id2").disabled, true);
+  assert.equal(rowRefreshButton(f, "id2").classList.contains("busy"), false);
+  assert.equal(rowRefreshButton(f, "id1").disabled, false);
+  refreshing("id2", true);
+  refreshing("id0", false);
+  assert.equal(rowRefreshButton(f, "id0").disabled, true);
+  refreshing("id2", false);
+  assert.equal(rowRefreshButton(f, "id0").disabled, false);
+  assert.equal(rowRefreshButton(f, "id2").disabled, false);
 });
 
 test("toolbar refreshes all accounts and exports all or the exact selected row", async () => {

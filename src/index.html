@@ -112,8 +112,12 @@
         </div>
         <!-- 筛选工具栏：统计对象 / 时间跨度两组，右侧刷新与数据更新时间 -->
         <div class="surface usage-toolbar">
-          <div class="toolbar-group">
-            <span class="toolbar-label" data-i18n="usage.usageSource"></span>
+          <div class="toolbar-group usage-source-group">
+            <div class="usage-source-heading">
+              <span class="toolbar-label" data-i18n="usage.usageSource"></span>
+              <button id="usage-sources-toggle" class="usage-sources-toggle" type="button"
+                aria-expanded="false" aria-controls="usage-sources" hidden></button>
+            </div>
             <div id="usage-sources" class="chip-row" role="group" data-i18n-aria-label="usage.usageSource"></div>
           </div>
           <div class="toolbar-group">
@@ -144,13 +148,33 @@
               <button id="usage-range-apply" class="secondary compact" type="button" data-i18n="usage.runQuery"></button>
             </div>
             <div class="toolbar-side">
-              <span id="usage-updated" class="muted small"></span>
+              <div class="usage-toolbar-meta">
+                <div id="usage-sync-inline" hidden>
+                  <span class="usage-sync-action"></span>
+                  <span class="usage-sync-quantity"></span>
+                </div>
+                <span id="usage-updated" class="muted small"></span>
+              </div>
               <button id="usage-raw" class="icon-action" type="button" hidden data-i18n-title="usage.viewIndividualUsageEventsForThisAccount" data-i18n-aria-label="usage.viewUsageEvents">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/></svg>
               </button>
               <button id="usage-snapshot" class="icon-action" type="button" hidden data-i18n-title="usage.saveAnAllTimeUsageSnapshotFor" data-i18n-aria-label="usage.saveUsageSnapshot">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
               </button>
+              <div id="usage-sync-badge" class="usage-sync-badge" hidden>
+                <button id="usage-sync-toggle" class="usage-sync-toggle" type="button"
+                  aria-expanded="false" aria-controls="usage-sync-readout">
+                  <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M7 18h10a4.5 4.5 0 0 0 .4-9 6 6 0 0 0-11.5-.4A4.8 4.8 0 0 0 7 18Z"/>
+                    <path class="usage-sync-check" d="m9 12 2 2 4-4"/>
+                  </svg>
+                  <span class="usage-sync-label" aria-live="polite" aria-atomic="true"></span>
+                  <svg aria-hidden="true" class="usage-sync-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m5 7 3 3 3-3"/></svg>
+                </button>
+                <div class="usage-sync-flyout is-compact">
+                  <div id="usage-sync-summary" hidden></div>
+                </div>
+              </div>
               <button id="usage-refresh" class="icon-action" type="button" data-i18n-title="usage.recalculateThisViewAndRefreshTheAssociated" data-i18n-aria-label="usage.refresh">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
               </button>
@@ -158,8 +182,6 @@
           </div>
           <p id="usage-codex-device-error" class="status bad" role="status" hidden></p>
         </div>
-
-        <div id="usage-sync-summary" hidden></div>
 
         <!-- 本地 Codex 用量分析：扫描本机会话日志折算等价费用；统计范围由上方时间跨度 TAB 决定 -->
         <div id="usage-local-form" class="surface" hidden>
@@ -723,7 +745,7 @@
                 <h3 data-i18n="settings.gptUsageSync"></h3>
                 <p data-i18n="settings.syncUsageRecordsAcrossDevicesSyncStays"></p>
               </div>
-              <div id="gpt-sync-progress" hidden></div>
+              <div class="settings-sync-slot"><div id="gpt-sync-progress" hidden></div></div>
               <section class="settings-group" aria-labelledby="settings-server-title">
                 <h4 id="settings-server-title" data-i18n="settings.serverConnection"></h4>
                 <label class="toggle">
