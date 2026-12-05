@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "my-ai-assistant",
-  "version": "2.0.2",
+  "version": "2.1.0",
   "identifier": "com.xilore.myaiassistant",
   "build": {
     "frontendDist": "../src"
@@ -25,7 +25,7 @@
         "label": "tray",
         "url": "tray.html",
         "title": "my-ai-assistant",
-        "width": 400,
+        "width": 480,
         "height": 600,
         "resizable": false,
         "decorations": false,

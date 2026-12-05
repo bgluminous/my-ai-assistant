@@ -172,7 +172,7 @@
       .tray-actions .icon-action + .icon-action { margin-left: 0; }
       .tray-empty { padding: 28px 16px; text-align: center; color: var(--muted); font-size: 12.5px; }
       .tray-overview { flex: 1; min-height: 0; overflow-y: auto; padding: 0 16px 14px; }
-      #tray-ov-report { display: grid; gap: 16px; }
+      #tray-ov-report { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
       .tray-metrics {
         display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
         gap: 12px; margin: 0; padding: 15px 0 13px; border-bottom: 1px solid var(--border);
@@ -206,13 +206,28 @@
         overflow: hidden; text-overflow: ellipsis;
       }
       .tray-breakdown thead th:first-child {
-        width: 43%; padding-inline-start: 0; text-align: start; font-size: 12px; font-weight: 650; color: var(--text-strong);
+        padding-inline-start: 0; text-align: start; font-size: 12px; font-weight: 650; color: var(--text-strong);
       }
+      .tray-breakdown .tray-speed-heading { width: 108px; }
+      .tray-breakdown .tray-tokens-heading { width: 76px; }
+      .tray-breakdown .tray-cost-heading { width: 82px; }
+      @media (max-width: 420px) {
+        .tray-breakdown .tray-speed-heading { width: 25%; }
+        .tray-breakdown .tray-tokens-heading { width: 18%; }
+        .tray-breakdown .tray-cost-heading { width: 20%; }
+      }
+      #tray-models .tray-row-name { white-space: normal; overflow-wrap: anywhere; }
       .tray-breakdown tbody th, .tray-breakdown tbody td { padding: 5px 0 5px 5px; border: 0; vertical-align: middle; }
       .tray-breakdown tbody th { padding-inline-start: 0; text-align: start; font-weight: 500; }
       .tray-breakdown tbody td { text-align: end; font-variant-numeric: tabular-nums; }
       .tray-amount, .tray-share { display: block; line-height: 1.35; }
       .tray-share { font-size: 10px; color: var(--muted); }
+      .tray-breakdown .tray-speed-cell { padding-inline-start: 10px; }
+      .tray-speed-metric {
+        display: flex; align-items: baseline; justify-content: space-between; gap: 4px;
+        color: var(--muted); font-size: 10.5px; line-height: 1.4; text-align: start;
+      }
+      .tray-speed-value { color: var(--text); font-size: 11.5px; font-weight: 550; white-space: nowrap; }
       .tray-model-mix td { padding: 0 0 4px; }
       .tray-model-strip { display: flex; gap: 2px; height: 4px; border-radius: 4px; overflow: hidden; }
       .tray-ov-err { margin-top: 2px; color: var(--bad); font-size: 11px; font-weight: 400; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -361,14 +376,19 @@
           </section>
           <table id="tray-models" class="tray-breakdown" aria-labelledby="tray-model-heading" hidden>
             <thead>
-              <tr><th id="tray-model-heading" scope="col" data-i18n="usage.model"></th><th scope="col" data-i18n="tray.tokens"></th><th scope="col" data-i18n="usage.equivalentCost"></th></tr>
+              <tr>
+                <th id="tray-model-heading" scope="col" data-i18n="usage.model"></th>
+                <th class="tray-speed-heading" scope="col" data-i18n="tray.speedColumn" data-i18n-title="usage.avgOutputSpeed" hidden></th>
+                <th class="tray-tokens-heading" scope="col" data-i18n="tray.tokens"></th>
+                <th class="tray-cost-heading" scope="col" data-i18n="usage.equivalentCost"></th>
+              </tr>
               <tr class="tray-model-mix" aria-hidden="true" hidden><td colspan="3"><div class="tray-model-strip"></div></td></tr>
             </thead>
             <tbody></tbody>
           </table>
           <div id="tray-sources" hidden>
             <table class="tray-breakdown" aria-labelledby="tray-source-heading">
-              <thead><tr><th id="tray-source-heading" scope="col" data-i18n="pricing.source"></th><th scope="col" data-i18n="tray.tokens"></th><th scope="col" data-i18n="usage.equivalentCost"></th></tr></thead>
+              <thead><tr><th id="tray-source-heading" scope="col" data-i18n="pricing.source"></th><th class="tray-tokens-heading" scope="col" data-i18n="tray.tokens"></th><th class="tray-cost-heading" scope="col" data-i18n="usage.equivalentCost"></th></tr></thead>
               <tbody></tbody>
             </table>
           </div>

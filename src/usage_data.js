@@ -439,13 +439,31 @@ function makeScanSource({ prefix, command, codex = false }) {
     return entry;
   };
 
-  /** 优先今日键，其次 7/30/全部（用 daily 切片出当天）。 */
+  // 主窗口的周、月、自定义区间也可提供日切片。只选相同采集目录和全部设备的缓存。
+  function* coveringRanges(ymd, home) {
+    yield* PEEK_SCAN_RANGES;
+    if (!codex) return;
+    const keys = new Set(mem.keys());
+    const storagePrefix = USAGE_CACHE_PREFIX + prefix;
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (key?.startsWith(storagePrefix + "range:")) keys.add(key.slice(storagePrefix.length));
+      }
+    } catch { /* 仍可使用本窗口的内存缓存 */ }
+    for (const key of keys) {
+      const range = /^(range:(\d{4}-\d{2}-\d{2})_(\d{4}-\d{2}-\d{2})):/.exec(key);
+      if (range && range[2] <= ymd && ymd <= range[3] && key === scanKey(range[1], home)) yield range[1];
+    }
+  }
+
+  /** 优先今日键，其次从覆盖当天的多日结果切片。 */
   const peekForDay = (ymd, home) => {
     const h = home || "";
     const todayKey = todayRangeKey(ymd);
     const today = getCached(todayKey, h);
     if (today) return { entry: today, rangeKey: todayKey };
-    for (const rk of PEEK_SCAN_RANGES) {
+    for (const rk of coveringRanges(ymd, h)) {
       const entry = getCached(rk, h);
       if (entry && hasData(entry)) return { entry, rangeKey: rk };
     }
@@ -453,7 +471,7 @@ function makeScanSource({ prefix, command, codex = false }) {
   };
 
   const peekForPastDay = (ymd, home) =>
-    pastDayHit((rk) => getCached(rk, home || ""), ymd, PEEK_SCAN_RANGES, hasData);
+    pastDayHit((rk) => getCached(rk, home || ""), ymd, coveringRanges(ymd, home), hasData);
 
   /** 优先 30/7/全部的按日序列，供托盘近 7 日柱图；没有再退回今日键。 */
   const peekSeries = (ymd, home) => {
@@ -660,6 +678,19 @@ export function modelsOnDay(agg, ymd, rangeKey) {
       .filter((m) => m.tokens > 0);
   }
   return [];
+}
+
+/** 两种 Codex 输出速度各自按总输出时长加权，计数用于区分缺样本及显示提示。 */
+export function modelOutputSpeeds(stats) {
+  const { modelOutputTokens, modelOutputMs, modelResponses, contentTokens, outputMs, messages } = stats || {};
+  const measure = (tokens, ms, samples = 0) => ({
+    rate: samples > 0 && ms > 0 && Number.isFinite(tokens) ? tokens * 1000 / ms : null,
+    samples,
+  });
+  return {
+    model: measure(modelOutputTokens, modelOutputMs, modelResponses),
+    reply: measure(contentTokens, outputMs, messages),
+  };
 }
 
 // 恢复归档后既有账户 ID 不变，也必须丢弃旧聚合；正常分页同步由其调用者写入新缓存。

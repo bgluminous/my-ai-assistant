@@ -40,6 +40,7 @@ import {
   fetchClaudeScan,
   sliceDay,
   modelsOnDay,
+  modelOutputSpeeds,
   forgetUsageCacheFromEvent,
 } from "./usage_data.js";
 
@@ -778,7 +779,7 @@ function fillLegend(list, items) {
 }
 
 /** 合并当天各来源的同名模型。用量或费用排进前五的模型各占一行，其余合并一次。 */
-function trayModelRows(lists) {
+function trayModelRows(lists, modelPerformance) {
   const models = new Map();
   for (const list of lists) {
     for (const item of list || []) {
@@ -789,13 +790,21 @@ function trayModelRows(lists) {
       models.set(name, row);
     }
   }
+  const speedOnly = [];
+  for (const [name, stats] of Object.entries(modelPerformance || {})) {
+    const speeds = modelOutputSpeeds(stats);
+    if (speeds.model.rate == null && speeds.reply.rate == null) continue;
+    const row = models.get(name);
+    if (row) row.speeds = speeds;
+    else speedOnly.push({ name, tokens: null, usd: null, speeds });
+  }
   const ranked = [...models.values()].filter(row => row.tokens > 0 || row.usd > 0)
     .sort((a, b) => b.tokens - a.tokens || b.usd - a.usd);
-  if (ranked.length <= 5) return ranked;
+  if (ranked.length <= 5) return ranked.concat(speedOnly);
   const byCost = ranked.filter(row => row.usd > 0).sort((a, b) => b.usd - a.usd || b.tokens - a.tokens);
   const leaders = new Set([...ranked.slice(0, 5), ...byCost.slice(0, 5)]);
-  const rows = ranked.filter(row => leaders.has(row));
-  if (rows.length < ranked.length) {
+  const rows = ranked.filter(row => leaders.has(row)).concat(speedOnly);
+  if (leaders.size < ranked.length) {
     const other = { name: translate("shared.other"), tokens: 0, usd: 0 };
     for (const row of ranked) {
       if (leaders.has(row)) continue;
@@ -962,12 +971,35 @@ function amountCell(value, total, format, exact = format) {
   return cell;
 }
 
+function modelSpeedCell(speeds) {
+  const cell = document.createElement("td");
+  cell.className = "tray-speed-cell";
+  if (!speeds) return cell;
+  const addMetric = ({ rate, samples }, label, hint, prefix = "") => {
+    if (rate == null) return;
+    const metric = document.createElement("span");
+    metric.className = "tray-speed-metric";
+    metric.title = translate("tray.codexSpeedHint", translate(hint, fmtInt(samples)));
+    const value = document.createElement("span");
+    value.className = "tray-speed-value";
+    value.textContent = prefix + rate.toLocaleString(locale(), { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+    metric.append(translate(label), " ", value);
+    cell.append(metric);
+  };
+  addMetric(speeds.model, "tray.modelOutput", "usage.modelOutputSamples", "≈");
+  addMetric(speeds.reply, "tray.replyText", "usage.outputSpeedSamples");
+  return cell;
+}
+
 function renderBreakdown(section, rows) {
   section.hidden = !rows.length;
   const comparable = rows.filter(row => row.tokens > 0 || row.usd > 0).length > 1;
   const tokens = comparable ? rows.reduce((sum, row) => sum + row.tokens, 0) : 0;
   const usd = comparable ? rows.reduce((sum, row) => sum + row.usd, 0) : 0;
   const strip = section.querySelector(".tray-model-strip");
+  const speedHeading = section.querySelector(".tray-speed-heading");
+  const showSpeeds = speedHeading && rows.some(row => row.speeds);
+  if (speedHeading) speedHeading.hidden = !showSpeeds;
   const segments = [];
   const tableRows = rows.map((row, index) => {
     const tr = document.createElement("tr");
@@ -992,7 +1024,9 @@ function renderBreakdown(section, rows) {
       error.title = error.textContent = row.error;
       heading.append(error);
     }
-    tr.append(heading, amountCell(row.empty ? null : row.tokens, tokens, fmtTokens, fmtInt),
+    tr.append(heading);
+    if (showSpeeds) tr.append(modelSpeedCell(row.speeds));
+    tr.append(amountCell(row.empty ? null : row.tokens, tokens, fmtTokens, fmtInt),
       amountCell(row.empty ? null : row.usd, usd, fmtUsd));
     if (strip && row.tokens > 0) {
       const segment = document.createElement("span");
@@ -1005,13 +1039,14 @@ function renderBreakdown(section, rows) {
   });
   section.querySelector("tbody").replaceChildren(...tableRows);
   if (strip) {
+    strip.parentElement.colSpan = showSpeeds ? 4 : 3;
     strip.closest("tr").hidden = segments.length < 2;
     strip.replaceChildren(...segments);
   }
 }
 
 function renderOverview(data, statAtMs, scope) {
-  if (!data.rows.length) {
+  if (!data.rows.length && !data.models.length) {
     overviewTip(translate("trayPanel.noUsageData"), statAtMs);
     return;
   }
@@ -1070,6 +1105,11 @@ function dayPeekers(scope) {
 /** 已删除账户在所选统计日的切片缓存键。 */
 function deletedSliceKey(record, scope) {
   return `${record.accountId}:${scope.aggKey}`;
+}
+
+// modelPerformance 是整个查询区间的统计，多日缓存只能用来切当天的用量。
+function dayModelPerformance(hit, scope) {
+  return hit?.rangeKey === scope.aggKey ? hit.entry.scan.modelPerformance : null;
 }
 
 /** 从共享缓存拼出托盘总览：所选日数字用当天切片，24 小时柱用聚合结果的 hourly。
@@ -1152,7 +1192,8 @@ function buildOverviewData(scope, fetchErrors = new Map()) {
       models: modelsOnDay(agg, ymd, hit.rangeKey),
     });
   };
-  pushScanEntry("local", "ChatGPT", peek.scan(""), peek.scanSeries(""));
+  const codexHit = peek.scan("");
+  pushScanEntry("local", "ChatGPT", codexHit, peek.scanSeries(""));
   pushScanEntry("local-claude", translate("trayPanel.localClaude"), peek.claude(""), peek.claudeSeries(""));
 
   entries.sort((a, b) => b.row.tokens - a.row.tokens);
@@ -1162,7 +1203,7 @@ function buildOverviewData(scope, fetchErrors = new Map()) {
       totalUsd,
       rows: entries.map((e) => e.row),
       hourlySources: entries.map((e) => e.hourlySource),
-      models: trayModelRows(entries.map(entry => entry.models)),
+      models: trayModelRows(entries.map(entry => entry.models), dayModelPerformance(codexHit, scope)),
     },
     at: ats.length ? Math.min(...ats) : 0,
   };
@@ -1202,32 +1243,39 @@ function needsDayFetch(peeked, { force, maxAgeMs }) {
   return !isUsageCacheFresh(peeked.entry.at);
 }
 
-let overviewTail = Promise.resolve();
+let overviewQueue;
 let overviewErrors = new Map();
 
 /**
- * 排队加载总览。opts.force 为刷新按钮的强制刷新（全部来源立即重拉）；
+ * 同一统计日的刷新依次执行，切日后立即从新日期的缓存和存档加载。
+ * opts.force 为刷新按钮的强制刷新（全部来源立即重拉）；
  * opts.viewing 为用户主动查看：超过 VIEW_MAX_AGE_MS 的来源强制同步，其余用缓存。
  */
 function loadOverview(opts = {}) {
   if (opts.synchronize !== false && (opts.force || opts.viewing)) {
     void syncCodexUsage(opts.force ? "manual" : "viewing");
   }
-  const run = () => loadOverviewInner(opts);
-  overviewTail = overviewTail.then(run, run);
-  return overviewTail;
+  if (overviewQueue?.day !== trayDayMs) overviewQueue = { day: trayDayMs, tail: Promise.resolve() };
+  const queue = overviewQueue;
+  const run = () => {
+    if (queue === overviewQueue && trayTab === "overview") return loadOverviewInner(opts);
+  };
+  queue.tail = queue.tail.then(run, run);
+  return queue.tail;
 }
 
 /**
  * 统计所选日用量：先用共享缓存立即渲染，缺的 / 过期的再拉取并写回同一套 localStorage
  * （今天写 today: 键、昨天写 day: 键，与主窗口用量页互通）。加载期间用户切了统计日，
- * 本轮结果不再渲染，交给随后排队的新一轮。
+ * 本轮只写自己的缓存，由新日期的加载更新界面。
  */
 async function loadOverviewInner({ force = false, viewing = false } = {}) {
   const scope = dayScope();
+  const queue = overviewQueue;
   const revision = deletedRevision;
   const gptRevision = codexViewRevision;
-  const stillCurrent = () => trayTab === "overview" && trayDayMs === scope.start && revision === deletedRevision && gptRevision === codexViewRevision;
+  const stillCurrent = () => queue === overviewQueue && trayTab === "overview" && trayDayMs === scope.start
+    && revision === deletedRevision && gptRevision === codexViewRevision;
   const cursorAccounts = accounts.filter((a) => a.kind === "cursor" || a.kind === "opencode");
   const peek = dayPeekers(scope);
   const rule = { force, maxAgeMs: viewing ? VIEW_MAX_AGE_MS : null };
@@ -1274,9 +1322,15 @@ async function loadOverviewInner({ force = false, viewing = false } = {}) {
         })
     );
   }
-  if (needsDayFetch(peek.scan(""), rule)) {
+  const codexHit = peek.scan("");
+  const refreshCodex = needsDayFetch(codexHit, rule);
+  // 用量还新鲜但缺少单日测速时只补读存档；空的 modelPerformance 表示当天确实没有样本。
+  if (refreshCodex || !dayModelPerformance(codexHit, scope)) {
     jobs.push(
-      fetchCodexScan(scanArgs)
+      fetchCodexScan({
+        sinceMs: scope.start, untilMs: scope.end,
+        force: fetchForce || !refreshCodex, archiveOnly: !refreshCodex,
+      })
         .then(() => { fetchErrors.delete("local"); })
         .catch((error) => {
           if (!String(error).includes("sync_cancelled")) fetchErrors.set("local", syncError(error));
@@ -1291,14 +1345,15 @@ async function loadOverviewInner({ force = false, viewing = false } = {}) {
     );
   }
 
+  overviewLoading = jobs.length > 0;
+  updateRefreshButton();
   applyOverviewErrors(cached.data, fetchErrors, cursorAccounts);
-  if (cached.data.rows.length) renderOverview(cached.data, cached.at, scope);
+  const hasCachedRows = cached.data.rows.length > 0 || cached.data.models.length > 0;
+  if (hasCachedRows) renderOverview(cached.data, cached.at, scope);
   else if (!jobs.length) overviewTip(translate("trayPanel.noUsageData"), cached.at);
 
   if (!jobs.length) return;
-  overviewLoading = true;
-  updateRefreshButton();
-  if (!cached.data.rows.length && el("#tray-ov-report").hidden) overviewTip(translate("trayPanel.calculatingUsageFor", scope.word), cached.at);
+  if (!hasCachedRows && el("#tray-ov-report").hidden) overviewTip(translate("trayPanel.calculatingUsageFor", scope.word), cached.at);
   try {
     // 各来源完成后分别重绘，本机统计不必等其它来源或服务器网络请求。
     await Promise.allSettled(jobs.map((job) => job.finally(() => {
@@ -1308,8 +1363,10 @@ async function loadOverviewInner({ force = false, viewing = false } = {}) {
       renderOverview(next.data, next.at, scope);
     })));
   } finally {
-    overviewLoading = false;
-    updateRefreshButton();
+    if (queue === overviewQueue) {
+      overviewLoading = false;
+      updateRefreshButton();
+    }
   }
 }
 
@@ -1332,7 +1389,7 @@ function reloadCodexOverview() {
         errors === overviewErrors && handled === codexReloadRequested;
       try {
         await fetchCodexScan({
-          sinceMs: scope.start, ...(scope.past ? { untilMs: scope.end } : {}),
+          sinceMs: scope.start, untilMs: scope.end,
           force: true, archiveOnly: true,
         });
         if (!current()) continue;
@@ -1687,11 +1744,13 @@ function scheduleOverviewFromCache(key) {
   forgetUsageCacheFromEvent(key);
   if (trayTab !== "overview") return;
   if (key?.startsWith(`${USAGE_CACHE_PREFIX}${CODEX_SCAN_CACHE_PREFIX}`)) {
-    // GPT 的跨窗口写入只合并已有缓存，不能连带重试其它来源。
+    // 合并其它窗口的 GPT 缓存；缺少当日性能时只补读本地存档。
     const scope = dayScope();
     const next = buildOverviewData(scope, overviewErrors);
     applyOverviewErrors(next.data, overviewErrors, accounts.filter((a) => a.kind === "cursor" || a.kind === "opencode"));
     renderOverview(next.data, next.at, scope);
+    const hit = dayPeekers(scope).scan("");
+    if (hit && !dayModelPerformance(hit, scope)) void reloadCodexOverview();
     return;
   }
   clearTimeout(usageCacheTimer);

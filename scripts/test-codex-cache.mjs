@@ -98,6 +98,21 @@ test("device sets share one query in either order while the tray reads only the 
   assert.equal(calls.length, 2);
 });
 
+test("a Tray day can use another window's calendar range only for the same home and all devices", async () => {
+  const storage = new Map();
+  const main = await fixture(async () => scan(40), storage);
+  const tray = await fixture(async () => scan(0), storage);
+  const day = "2020-01-12", range = "range:2020-01-10_2020-01-15";
+  await main.api.fetchCodexScan({ key: range, home: "/other" });
+  await main.api.fetchCodexScan({ key: range, deviceIds: ["other-device"] });
+  assert.equal(tray.api.peekScanForDay(day), null);
+  assert.equal(tray.api.peekScanForPastDay(day), null);
+  await main.api.fetchCodexScan({ key: range });
+  assert.equal(tray.api.peekScanForDay(day).rangeKey, range);
+  assert.equal(tray.api.peekScanForPastDay(day).entry.scan.aggregate.totalTokens, 40);
+  assert.equal(tray.api.peekScanForPastDay("2020-01-16"), null);
+});
+
 test("clearing reloads only the archive until an explicit scan or sync", async () => {
   const calls = [];
   const f = await fixture((cmd) => { calls.push(cmd); return Promise.resolve(scan(1)); });

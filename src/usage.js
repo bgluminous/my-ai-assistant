@@ -27,6 +27,7 @@ import {
   getCachedAgg as cacheGetAgg,
   getCachedScan as cacheGetScan,
   getCachedClaudeScan as cacheGetClaudeScan,
+  modelOutputSpeeds,
   fetchCursorAggregate,
   fetchArchivedAggregate,
   listDeletedUsage,
@@ -583,8 +584,8 @@ function renderBreakdown(agg) {
 }
 
 function performanceCells(stats) {
-  const { turns = 0, firstTokenMs, firstTokenMedianMs, messages = 0, contentTokens, outputMs,
-    modelResponses = 0, modelOutputTokens, modelOutputMs } = stats || {};
+  const { turns = 0, firstTokenMs, firstTokenMedianMs } = stats || {};
+  const speeds = modelOutputSpeeds(stats);
   const format = (value, digits) => Number.isFinite(value) ? value.toLocaleString(locale(), {
     minimumFractionDigits: digits, maximumFractionDigits: digits,
   }) : "—";
@@ -593,14 +594,12 @@ function performanceCells(stats) {
   const latencyHint = turns
     ? translate("usage.firstTokenSummary", format(firstTokenMs / turns / 1000, 2), fmtInt(turns))
     : translate("usage.noFirstTokenSamples");
-  const speedLine = (label, hint, tokens, ms, count) => {
-    const speed = count && ms > 0 ? tokens * 1000 / ms : null;
-    return `<span class="output-speed-line" title="${escapeHtml(translate(hint, fmtInt(count)))}"><span class="muted">${escapeHtml(translate(label))}</span><span>${format(speed, 1)}</span></span>`;
-  };
+  const speedLine = (label, hint, { rate, samples }) =>
+    `<span class="output-speed-line" title="${escapeHtml(translate(hint, fmtInt(samples)))}"><span class="muted">${escapeHtml(translate(label))}</span><span>${format(rate, 1)}</span></span>`;
   return cell(format(median, 2), latencyHint)
     + '<td class="num"><span class="output-speeds">'
-    + speedLine("usage.modelOutputSpeed", "usage.modelOutputSamples", modelOutputTokens, modelOutputMs, modelResponses)
-    + speedLine("usage.visibleReplySpeed", "usage.outputSpeedSamples", contentTokens, outputMs, messages)
+    + speedLine("usage.modelOutputSpeed", "usage.modelOutputSamples", speeds.model)
+    + speedLine("usage.visibleReplySpeed", "usage.outputSpeedSamples", speeds.reply)
     + '</span></td>';
 }
 

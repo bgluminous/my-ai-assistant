@@ -969,6 +969,53 @@ async function accountAndTrayWindows(accounts, nowMs) {
   return { main, tray };
 }
 
+test("Tray groups the measured speeds in one column and shows speed-only models without inventing usage", async () => {
+  const empty = { aggregate: { totalTokens: 0, totalEquivalentUsd: 0, models: [], daily: [], hourly: [] } };
+  const measured = { ...empty, modelPerformance: {
+    fast: { modelResponses: 3, modelOutputTokens: 401, modelOutputMs: 5000, messages: 2, contentTokens: 200, outputMs: 4000 },
+    ultrafast: { modelResponses: 1, modelOutputTokens: 45, modelOutputMs: 500 },
+    standard: { messages: 1, contentTokens: 50, outputMs: 2000 },
+    latencyOnly: { turns: 1, firstTokenMedianMs: 1200 },
+  } };
+  const source = await readFile(new URL("../src/tray_panel.js", import.meta.url), "utf8");
+  const f = await fixture(source + "\nexport { loadOverview };", {
+    markup: await readFile(new URL("../src/tray.html", import.meta.url), "utf8"), realModules: ["usage_data"],
+    nowMs: Date.now(), invoke: async cmd => {
+      if (cmd === "accounts_list") return { accounts: [], intervalMinutes: 0 };
+      if (cmd === "cursor_usage_deleted_list") return [];
+      if (cmd === "codex_scan_sessions" || cmd === "codex_usage_query") return measured;
+      if (cmd === "claude_scan_sessions") return empty;
+    },
+  });
+  await tick();
+  assert.equal(f.document.querySelector("#tray-ov-report").hidden, false);
+  const table = f.document.querySelector("#tray-models");
+  const rows = [...table.querySelectorAll("tbody tr")];
+  const speedHeading = table.querySelector(".tray-speed-heading");
+  assert.equal(speedHeading.hidden, false);
+  assert.equal(speedHeading.textContent, "速度（Token/s）");
+  assert.deepEqual(rows.map(row => row.querySelector("th").textContent), ["fast", "ultrafast", "standard"]);
+  assert.deepEqual(rows.map(row => [...row.querySelectorAll(".tray-speed-value")].map(el => el.textContent)),
+    [["≈80.2", "50.0"], ["≈90.0"], ["25.0"]]);
+  for (const row of rows) {
+    assert.equal(row.children.length, 4);
+    assert.equal(row.children[1].className, "tray-speed-cell");
+    assert.deepEqual([...row.querySelectorAll(".tray-amount")].map(el => el.textContent), ["—", "—"]);
+  }
+  const [model, reply] = rows[0].querySelectorAll(".tray-speed-metric");
+  assert.match(model.title, /Codex.*工具调用参数.*有效响应数为 3/);
+  assert.match(reply.title, /Codex.*2 条有效回复/);
+  assert.equal(table.querySelector(".tray-model-mix").hidden, true);
+  assert.equal(table.querySelector(".tray-model-mix td").colSpan, 4);
+  assert.equal(f.document.querySelector("#tray-sources").hidden, true);
+  measured.modelPerformance = {};
+  measured.aggregate = { ...empty.aggregate, totalTokens: 10, models: [{ model: "fast", totalTokens: 10, equivalentUsd: 0 }] };
+  await f.api.loadOverview({ force: true });
+  assert.equal(speedHeading.hidden, true);
+  assert.equal(table.querySelector("tbody tr").children.length, 3);
+  assert.equal(table.querySelector(".tray-model-mix td").colSpan, 3);
+});
+
 test("subscription tooltips in the account list and tray preserve local minutes and calendar dates", async () => {
   const midnight = new Date(2026, 11, 1, 0, 0, 58).toISOString();
   const afternoon = new Date(2026, 11, 1, 15, 30, 49).toISOString();

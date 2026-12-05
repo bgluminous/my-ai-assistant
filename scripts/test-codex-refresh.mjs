@@ -17,7 +17,8 @@ function deferred() {
   return { promise, resolve, reject };
 }
 function scan(tokens = 10) {
-  return { aggregate: { totalTokens: tokens, totalEquivalentUsd: 1, models: [], daily: [], hourly: [] }, roots: [], sessions: 1 };
+  return { aggregate: { totalTokens: tokens, totalEquivalentUsd: 1, models: [], daily: [], hourly: [] },
+    modelPerformance: {}, roots: [], sessions: 1 };
 }
 
 async function fixture(name, { sync, ipc, accounts = [], globalMinutes = 0, syncStatus = { state: "idle" } } = {}) {
@@ -143,7 +144,7 @@ async function fixture(name, { sync, ipc, accounts = [], globalMinutes = 0, sync
   if (name === "usage") entry.namespace.initUsage();
   await tick();
   calls.length = 0;
-  return { api: entry.namespace, calls, timers, intervals, hooks, el,
+  return { api: entry.namespace, usageData: data.namespace, calls, timers, intervals, hooks, el,
     async advance(ms) {
       const until = now + ms;
       let turns = 0;
@@ -326,8 +327,17 @@ test("tray model rows merge sources and retain both token and cost leaders witho
     return result;
   }
   const f = await fixture("tray_panel", { ipc: cmd => {
-    if (cmd === "codex_scan_sessions" || cmd === "codex_usage_query") return sample(models);
-    if (cmd === "claude_scan_sessions") return sample([{ model: "m0", totalTokens: 25, equivalentUsd: 2 }]);
+    if (cmd === "codex_scan_sessions" || cmd === "codex_usage_query") return {
+      ...sample(models),
+      modelPerformance: {
+        m0: { modelResponses: 3, modelOutputTokens: 400, modelOutputMs: 5000, messages: 2, contentTokens: 200, outputMs: 4000 },
+        m7: { messages: 1, contentTokens: 60, outputMs: 1000 },
+      },
+    };
+    if (cmd === "claude_scan_sessions") return {
+      ...sample([{ model: "m0", totalTokens: 25, equivalentUsd: 2 }]),
+      modelPerformance: { m0: { messages: 1, contentTokens: 999, outputMs: 1000 } },
+    };
   } });
   f.api.choose("overview");
   await f.api.loadOverview();
@@ -338,6 +348,78 @@ test("tray model rows merge sources and retain both token and cost leaders witho
   ]);
   assert.equal(report.models.reduce((n, row) => n + row.tokens, 0), report.totalTokens);
   assert.equal(report.models.reduce((n, row) => n + row.usd, 0), report.totalUsd);
+  assert.equal(report.models[0].speeds.model.rate, 80);
+  assert.equal(report.models[0].speeds.reply.rate, 50);
+  assert.ok(report.models.slice(1).every(row => !row.speeds));
+});
+
+test("Tray shows a multi-day usage slice immediately and reads speeds only from the selected day", async () => {
+  for (const period of ["all", "week"]) {
+    const archive = deferred(), wide = scan(500);
+    wide.modelPerformance = { "wrong-range": { modelResponses: 1, modelOutputTokens: 999, modelOutputMs: 1000 } };
+    const f = await fixture("tray_panel", { ipc: cmd => {
+      if (cmd === "codex_scan_sessions") return wide;
+      if (cmd === "codex_usage_query") return archive.promise;
+      if (cmd === "claude_scan_sessions") return scan(0);
+    } });
+    const past = period === "week";
+    const { dayStartMs, localYmd, fetchCodexScan } = f.usageData;
+    const start = dayStartMs(past ? -1 : 0), end = dayStartMs(past ? 0 : 1);
+    wide.aggregate.daily = [{ date: localYmd(start), tokens: 40, equivalentUsd: 1,
+      models: [{ model: "fast", tokens: 40, equivalentUsd: 1 }] }];
+    await fetchCodexScan(past ? { sinceMs: dayStartMs(-6), untilMs: dayStartMs(1) } : { days: 0 });
+    f.calls.length = 0;
+    f.api.choose("overview");
+    if (past) f.api.shiftDay(-1);
+    const ready = f.api.loadOverview();
+    await tick();
+    const preview = f.hooks.renders.at(-1);
+    assert.equal(preview.totalTokens, 40);
+    assert.deepEqual(Array.from(preview.models, row => row.name), ["fast"]);
+    assert.equal(preview.models[0].speeds, undefined);
+    const reads = f.calls.filter(c => c.cmd === "codex_usage_query");
+    assert.equal(reads.length, 1);
+    assert.deepEqual([reads[0].args.sinceMs, reads[0].args.untilMs, reads[0].args.deviceIds], [start, end, null]);
+    assert.ok(!f.calls.some(c => c.cmd === "codex_scan_sessions"));
+
+    const day = scan(40);
+    day.aggregate.models = [{ model: "fast", totalTokens: 40, equivalentUsd: 1 }];
+    day.modelPerformance.fast = { modelResponses: 1, modelOutputTokens: 45, modelOutputMs: 500 };
+    archive.resolve(day);
+    await ready;
+    const [row] = f.hooks.renders.at(-1).models;
+    assert.equal(row.speeds.model.rate, 90);
+    assert.equal(row.speeds.reply.rate, null);
+    assert.equal(f.calls.filter(c => c.cmd === "codex_usage_sync_now").length, past ? 1 : 0);
+  }
+});
+
+test("switching days during a speed backfill starts the new day immediately and keeps its loading state", async () => {
+  const today = deferred(), yesterday = deferred(), wide = scan(500);
+  const f = await fixture("tray_panel", { ipc: (cmd, args) => {
+    if (cmd === "codex_scan_sessions") return wide;
+    if (cmd === "codex_usage_query") return args.sinceMs === f.usageData.dayStartMs(0) ? today.promise : yesterday.promise;
+    if (cmd === "claude_scan_sessions") return scan(0);
+  } });
+  const { localYmd, dayStartMs } = f.usageData;
+  wide.aggregate.daily = [0, -1].map(offset => ({ date: localYmd(dayStartMs(offset)), tokens: 10, equivalentUsd: 1 }));
+  await f.usageData.fetchCodexScan({ days: 0 });
+  f.api.choose("overview");
+  const first = f.api.loadOverview();
+  await tick();
+  f.api.shiftDay(-1);
+  await tick();
+  assert.equal(f.calls.filter(c => c.cmd === "codex_usage_query").length, 2);
+  assert.equal(f.hooks.renders.at(-1).scope.start, dayStartMs(-1));
+  today.resolve({ ...scan(0), modelPerformance: { today: { modelResponses: 1, modelOutputTokens: 200, modelOutputMs: 1000 } } });
+  await first;
+  assert.equal(f.api.state().overviewLoading, true);
+  assert.equal(f.hooks.renders.at(-1).models.length, 0);
+  yesterday.resolve({ ...scan(0), modelPerformance: { yesterday: { messages: 1, contentTokens: 35, outputMs: 1000 } } });
+  await f.api.loadOverview();
+  const report = f.hooks.renders.at(-1);
+  assert.deepEqual(Array.from(report.models, row => [row.name, row.speeds.reply.rate]), [["yesterday", 35]]);
+  assert.equal(f.api.state().overviewLoading, false);
 });
 
 test("the Tray accounts tab and overview manually sync without accounts and finish loading", async () => {
@@ -459,22 +541,29 @@ test("late GPT archive results cannot overwrite a new source, date, device or co
 test("Tray date switches are not queued behind sync and ignore the old day's late archive result", async () => {
   const remote = deferred(), old = deferred();
   let holdArchive = false;
+  function timedScan(tokens) {
+    return { ...scan(tokens), modelPerformance: { fast: { messages: 1, contentTokens: tokens, outputMs: 1000 } } };
+  }
   const f = await fixture("tray_panel", { sync: () => remote.promise, ipc: (cmd, args) => {
     if (cmd === "codex_usage_query" && holdArchive) return old.promise;
-    if (["codex_usage_query", "codex_scan_sessions"].includes(cmd)) return scan(args.untilMs ? 25 : 10);
+    if (["codex_usage_query", "codex_scan_sessions"].includes(cmd)) {
+      return timedScan(args.sinceMs < f.usageData.dayStartMs(0) ? 25 : 10);
+    }
   } });
   f.api.choose("overview");
   await f.api.loadOverview({ viewing: true });
+  assert.equal(f.hooks.renders.at(-1).models[0].speeds.reply.rate, 10);
   holdArchive = true;
   await f.event("local");
   holdArchive = false;
   f.api.shiftDay(-1);
   await f.api.loadOverview();
   const day = f.hooks.renders.at(-1).scope.start;
-  old.resolve(scan(999));
+  old.resolve(timedScan(999));
   await tick();
   assert.equal(f.hooks.renders.at(-1).scope.start, day);
   assert.equal(f.hooks.renders.at(-1).rows.find(r => r.id === "local").tokens, 25);
+  assert.equal(f.hooks.renders.at(-1).models[0].speeds.reply.rate, 25);
   assert.equal(f.api.state().overviewLoading, false);
   assert.equal(f.calls.filter(c => c.cmd === "codex_usage_sync_now").length, 1);
   remote.resolve({ state: "idle" });
