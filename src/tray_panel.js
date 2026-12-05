@@ -3,11 +3,11 @@ import { loadAccountList, trackAccountOrder, orderHandle, initRowOrder } from ".
 import { refreshByProvider } from "./account_refresh.js";
 import { switchLocalClients, switchCursorProfile, startSwitchResultCountdown } from "./linked_client_ui.js";
 import { switchOpenCode } from "./opencode_ui.js";
-import { el, invoke, listen, resetError, fmtInt, fmtTokens, fmtUsd, compactTokens, fmtShare, colorFor, chartAnimMs, setChartHoverHit, bindChartHoverLeave, pieSliceLabelsPlugin, setupDesktopGuards, kindLabel } from "./shared.js";
+import { el, invoke, listen, resetError, fmtInt, fmtTokens, fmtUsd, compactTokens, fmtShare, colorFor, chartAnimMs, setChartHoverHit, bindChartHoverLeave, setupDesktopGuards, kindLabel } from "./shared.js";
 import { accountPlanInfo, relativeFromUnixSeconds, relativeFromMs, accountDateInfo, quotaResetInfo, quotaWindowLabel, remainInfo, onDemandBrief, creditsBrief, resetCreditsBrief, maskToken, cursorIdentity } from "./account_format.js";
 import { updatePresentation } from "./update_status.js";
-import { syncError } from "./usage_sync.js";
-import { mountSyncProgress, refreshSyncStatus } from "./sync_progress.js";
+import { initTraySyncStatus, syncError } from "./usage_sync.js";
+import { refreshSyncStatus } from "./sync_progress.js";
 import {
   USAGE_CACHE_PREFIX,
   CODEX_SCAN_CACHE_PREFIX,
@@ -57,7 +57,7 @@ function updateNotice(view) {
   notice.hidden = !ui.failed && !view.latestVersion && !ui.paused;
   notice.textContent = view.forceUpdate ? translate("trayPanel.updateRequiredOpenMainWindow") : ui.paused ? translate("trayPanel.preparingToInstallTheUpdate") : ui.failed ? translate("trayPanel.updateFailedOpenMainWindowToRetry") : translate("trayPanel.versionView", view.latestVersion);
   notice.title = ui.text;
-  for (const node of document.querySelectorAll(".tray-tabs, #tray-list, #tray-overview, #tray-modal")) node.inert = view.forceUpdate || ui.paused;
+  for (const node of document.querySelectorAll(".tray-head, #tray-list, #tray-overview, #tray-modal")) node.inert = view.forceUpdate || ui.paused;
   el("#tray-refresh").disabled = view.forceUpdate || ui.paused;
   el("#tray-add").disabled = view.forceUpdate || ui.paused;
 }
@@ -154,7 +154,7 @@ function deletedAccountLabel(record) {
   return translate("trayPanel.deleted", label);
 }
 
-function syncHeaderRefresh() {
+function updateRefreshButton() {
   const btn = el("#tray-refresh");
   // 其它窗口正在刷新账户时同样视为忙碌：按钮转圈、不允许再排一轮
   const remoteBusy = remoteRefreshingIds.size > 0;
@@ -177,10 +177,11 @@ function syncHeaderRefresh() {
 function syncOverviewLoading() {
   const busy = trayTab === "overview" && overviewLoading;
   el("#tray-ov-loading").hidden = !busy;
-  if (busy) el("#tray-ov-loading-text").textContent = overviewDom ? translate("trayPanel.updating") : translate("usage.calculating");
+  el("#tray-overview").setAttribute("aria-busy", String(busy));
+  if (busy) el("#tray-ov-loading-text").textContent = translate(el("#tray-ov-report").hidden ? "usage.calculating" : "trayPanel.updating");
 }
 
-/** 总览头部的数据时间：「更新于 HH:MM」，超过缓存有效期加「（缓存）」；无数据时隐藏。 */
+/** 底栏显示所选日的数据时间和缓存状态。 */
 function setOverviewUpdated(statAtMs) {
   const node = el("#tray-ov-updated");
   if (!Number.isFinite(statAtMs) || statAtMs <= 0) {
@@ -216,12 +217,17 @@ let trayTab = readTab();
 function applyTab() {
   hideTrayChartTooltip();
   for (const btn of document.querySelectorAll(".tray-tab")) {
-    btn.classList.toggle("active", btn.dataset.tab === trayTab);
+    const selected = btn.dataset.tab === trayTab;
+    btn.classList.toggle("active", selected);
+    btn.setAttribute("aria-pressed", String(selected));
   }
+  el("#tray-day-picker").hidden = trayTab !== "overview";
+  el("#tray-overview-meta").hidden = trayTab !== "overview";
+  el("#tray-account-count").hidden = trayTab !== "accounts";
   el("#tray-add").hidden = trayTab === "overview";
   el("#tray-list").hidden = trayTab === "overview";
   el("#tray-overview").hidden = trayTab !== "overview";
-  syncHeaderRefresh();
+  updateRefreshButton();
 }
 
 function setTab(tab) {
@@ -475,6 +481,7 @@ function render() {
   if (trayTab === "accounts" && (!rowOrder || rowOrder.canRender())) {
     const list = el("#tray-list");
     const rows = accountOrder.rows(accounts);
+    el("#tray-account-count").textContent = translate("tray.accountCount", fmtInt(rows.length));
     list.replaceChildren(...rows.map(accountRow));
     if (!rows.length) {
       const empty = document.createElement("div");
@@ -483,7 +490,7 @@ function render() {
       list.append(empty);
     }
   }
-  syncHeaderRefresh();
+  updateRefreshButton();
 }
 
 /* ---------- 数据 ---------- */
@@ -586,25 +593,24 @@ async function refreshAll() {
 /* ---------- 总览：今天 / 昨天 token 用量（与主窗口用量页共用 usage_data 缓存） ---------- */
 
 function overviewTip(text, statAtMs = 0) {
-  teardownOverview();
-  const tip = document.createElement("div");
-  tip.className = "tray-empty";
+  destroyHourlyChart();
+  el("#tray-ov-report").hidden = true;
+  const tip = el("#tray-ov-empty");
   tip.textContent = text;
-  el("#tray-ov-body").replaceChildren(tip);
+  tip.hidden = false;
   // 「暂无用量数据」同样是一次统计结果，带上数据时间；确实没有任何数据（首次统计中）时为 0，隐藏
   setOverviewUpdated(statAtMs);
   syncOverviewLoading();
 }
 
-/**
- * 头部统计日标签与日期导航跟随所选日：标签「今日 / 昨日 / M月D日已用」，导航显示「今天 / 昨天 /
- * MM-DD 周X」（紧凑，避免挤压左侧标签与数据时间），完整日期放悬停提示；到今天时禁用「下一天」。
- */
+/** 页首显示所选日，悬停可查看完整日期。 */
 function applyDayHead() {
   const scope = dayScope();
-  el("#tray-ov-label").textContent = translate("trayPanel.usage", scope.word);
   const d = new Date(scope.start);
   const label = el("#tray-day-label");
+  if (label.title && label.title !== scope.ymd) {
+    overviewTip(translate("trayPanel.calculatingUsageFor", scope.word));
+  }
   label.textContent = !scope.past
     ? translate("usage.today")
     : scope.start === dayStartMs(-1)
@@ -633,10 +639,7 @@ function shiftDay(direction) {
 
 /* ---------- 总览图表（Chart.js 全局脚本，缺失时静默跳过） ---------- */
 
-// 三联迷你饼图实例（模型 Token / 模型费用 / 来源）
-const pies = { modelToken: null, modelCost: null, source: null };
 let hourlyStack = null;
-let overviewDom = null; // 常驻 DOM，刷新时原地改数字 / 更新图表，避免整页重建闪烁
 let chartTooltip = null;
 let chartTooltipOwner = null;
 
@@ -645,7 +648,7 @@ function hideTrayChartTooltip() {
   chartTooltipOwner = null;
 }
 
-// 三个小圆环放不下完整提示，统一用画布外的浮层，并限制在托盘窗口内。
+// 小窗口的小时明细显示在画布外，位置限制在托盘内。
 function renderTrayChartTooltip({ chart, tooltip }) {
   if (!tooltip.opacity || !chart.canvas.matches(":hover")) {
     if (chartTooltipOwner === chart) hideTrayChartTooltip();
@@ -691,59 +694,19 @@ window.addEventListener("blur", hideTrayChartTooltip);
 document.addEventListener("scroll", hideTrayChartTooltip, true);
 document.addEventListener("visibilitychange", hideTrayChartTooltip);
 
-function destroyCharts() {
+function destroyHourlyChart() {
   hideTrayChartTooltip();
-  for (const chart of [pies.modelToken, pies.modelCost, pies.source, hourlyStack]) {
-    if (chart) {
-      try { chart.destroy(); } catch { /* ignore */ }
-    }
-  }
-  pies.modelToken = null;
-  pies.modelCost = null;
-  pies.source = null;
+  // Chart.js 在构造完成前就登记画布，失败后的重试也要清理这个实例。
+  const chart = hourlyStack || globalThis.Chart?.getChart?.(el("#tray-hourly-canvas"));
   hourlyStack = null;
-  // 构造中途失败的实例已注册到画布但模块变量拿不到，不清理会让之后的
-  // new Chart 永远抛「Canvas is already in use」
-  if (overviewDom && typeof Chart !== "undefined" && typeof Chart.getChart === "function") {
-    const canvases = [
-      overviewDom.tokenPie.canvas,
-      overviewDom.costPie.canvas,
-      overviewDom.sourcePie.canvas,
-      overviewDom.bar.canvas,
-    ];
-    for (const canvas of canvases) {
-      const orphan = Chart.getChart(canvas);
-      if (orphan) {
-        try { orphan.destroy(); } catch { /* ignore */ }
-      }
-    }
+  if (chart) {
+    try { chart.destroy(); } catch { /* 构造未完成时画布可能已分离。 */ }
   }
-}
-
-function teardownOverview() {
-  destroyCharts();
-  overviewDom = null;
 }
 
 function cssVar(name) {
   const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
   return v || undefined;
-}
-
-function hasChartLib() {
-  return typeof Chart !== "undefined";
-}
-
-function chartMotion() {
-  const duration = chartAnimMs(520);
-  return {
-    duration,
-    easing: "easeOutQuart",
-    animations: {
-      colors: { duration: chartAnimMs(150), easing: "easeOutQuad" },
-      borderWidth: { duration: chartAnimMs(150) },
-    },
-  };
 }
 
 // 原生托盘窗口隐藏 / 换屏后，ResizeObserver 可能仍留下旧尺寸。
@@ -795,25 +758,6 @@ const trayChartSizePlugin = {
   },
 };
 
-/** 图表小节：标题 + 定高画布容器 + 图例列表，返回 { wrap, label, canvas, box, legend }。 */
-function chartSection(title, height, { legendRow = false } = {}) {
-  const wrap = document.createElement("div");
-  wrap.className = "tray-chart";
-  const label = document.createElement("div");
-  label.className = "tray-ov-label";
-  label.textContent = title;
-  const box = document.createElement("div");
-  box.className = "tray-chart-box";
-  box.style.height = `${height}px`;
-  const canvas = document.createElement("canvas");
-  box.append(canvas);
-  const legend = document.createElement("ul");
-  legend.className = `tray-legend${legendRow ? " tray-legend-row" : ""}`;
-  legend.hidden = true;
-  wrap.append(label, box, legend);
-  return { wrap, label, canvas, box, legend };
-}
-
 /** 填充图例（只展示，不做点击切换）：色块 + 名称，超长省略，悬停看全名与数值。 */
 function fillLegend(list, items) {
   list.replaceChildren(
@@ -833,51 +777,34 @@ function fillLegend(list, items) {
   list.hidden = !items.length;
 }
 
-function shortModel(name) {
-  const s = String(name || "");
-  if (s.length <= 20) return s;
-  return `${s.slice(0, 9)}…${s.slice(-8)}`;
-}
-
-/** 各来源当日模型合并为总量表（token 与等价费用），供两个模型饼图各自取 Top。 */
-function mergeModelTotals(lists) {
-  const map = new Map();
-  for (const list of lists || []) {
-    for (const m of list || []) {
-      const key = m.model || translate("trayPanel.unknownModel");
-      const cur = map.get(key) || { model: key, tokens: 0, usd: 0 };
-      cur.tokens += Number(m.tokens) || 0;
-      cur.usd += Number(m.usd) || 0;
-      map.set(key, cur);
+/** 合并当天各来源的同名模型。用量或费用排进前五的模型各占一行，其余合并一次。 */
+function trayModelRows(lists) {
+  const models = new Map();
+  for (const list of lists) {
+    for (const item of list || []) {
+      const name = item.model || translate("trayPanel.unknownModel");
+      const row = models.get(name) || { name, tokens: 0, usd: 0 };
+      row.tokens += Number(item.tokens) || 0;
+      row.usd += Number(item.usd) || 0;
+      models.set(name, row);
     }
   }
-  return [...map.values()];
-}
-
-/** 按指定指标（tokens / usd）降序取 Top 5 切片，其余合并为「其他」。 */
-function topModelShares(all, metric) {
-  const other = metric === "usd" ? "tokens" : "usd";
-  const list = (all || [])
-    .filter((m) => m[metric] > 0)
-    .slice()
-    .sort((a, b) => b[metric] - a[metric] || b[other] - a[other]);
-  if (list.length <= 5) return list;
-  const top = list.slice(0, 5);
-  const rest = list.slice(5);
-  top.push({
-    model: translate("shared.other"),
-    tokens: rest.reduce((s, m) => s + m.tokens, 0),
-    usd: rest.reduce((s, m) => s + m.usd, 0),
-  });
-  return top;
-}
-
-function hoverOpts(hitBorder) {
-  return {
-    dim: 0.35,
-    hitBorder,
-    stroke: cssVar("--chart-tick-strong"),
-  };
+  const ranked = [...models.values()].filter(row => row.tokens > 0 || row.usd > 0)
+    .sort((a, b) => b.tokens - a.tokens || b.usd - a.usd);
+  if (ranked.length <= 5) return ranked;
+  const byCost = ranked.filter(row => row.usd > 0).sort((a, b) => b.usd - a.usd || b.tokens - a.tokens);
+  const leaders = new Set([...ranked.slice(0, 5), ...byCost.slice(0, 5)]);
+  const rows = ranked.filter(row => leaders.has(row));
+  if (rows.length < ranked.length) {
+    const other = { name: translate("shared.other"), tokens: 0, usd: 0 };
+    for (const row of ranked) {
+      if (leaders.has(row)) continue;
+      other.tokens += row.tokens;
+      other.usd += row.usd;
+    }
+    rows.push(other);
+  }
+  return rows;
 }
 
 function onChartHover(_event, elements, chart) {
@@ -886,133 +813,8 @@ function onChartHover(_event, elements, chart) {
   setChartHoverHit(chart, hit ? { datasetIndex: hit.datasetIndex, index: hit.index } : null);
 }
 
-/**
- * 三联迷你饼图（环形，无图例——空间只有约 1/3 面板宽）：扇区上标注占比，
- * 名称与数值看 tooltip。cfg 提供各图差异点：
- * { titleOf(row), fmtValue(value), afterOf(row) }。
- */
-function makeMiniPie(canvas, cfg) {
-  const motion = chartMotion();
-  const chart = new Chart(canvas, {
-    type: "doughnut",
-    data: {
-      labels: [],
-      datasets: [
-        {
-          data: [],
-          backgroundColor: [],
-          hoverBackgroundColor: [],
-          borderColor: cssVar("--chart-border"),
-          borderWidth: 2,
-          hoverOffset: 6,
-        },
-      ],
-    },
-    plugins: [trayChartSizePlugin, pieSliceLabelsPlugin],
-    options: {
-      responsive: true,
-      maintainAspectRatio: false,
-      animation: { duration: motion.duration, easing: motion.easing, animateRotate: true, animateScale: true },
-      animations: motion.animations,
-      cutout: "55%",
-      interaction: { mode: "nearest", intersect: true },
-      onHover: onChartHover,
-      plugins: {
-        legend: { display: false },
-        tooltip: {
-          enabled: false,
-          external: renderTrayChartTooltip,
-          position: "nearest",
-          callbacks: {
-            title(items) {
-              const row = items.length ? items[0].chart.$shares && items[0].chart.$shares[items[0].dataIndex] : null;
-              return row ? cfg.titleOf(row) : "";
-            },
-            label(ctx) {
-              const total = ctx.dataset.data.reduce((s, v) => s + (Number(v) || 0), 0);
-              const share = fmtShare(ctx.parsed, total);
-              return ` ${cfg.fmtValue(ctx.parsed)}${share ? `（${share}）` : ""}`;
-            },
-            afterLabel(ctx) {
-              const row = ctx.chart.$shares && ctx.chart.$shares[ctx.dataIndex];
-              return row ? cfg.afterOf(row) : "";
-            },
-          },
-        },
-      },
-    },
-  });
-  // 扇区上只标占比（图窄放不下数值）；配置挂实例属性，不能进 options.plugins
-  chart.$pieSliceLabels = {
-    font: 9,
-    minAngle: 0.5,
-    formatter: (_value, share) => share,
-  };
-  chart.$hoverKey = "";
-  chart.$hoverOpts = hoverOpts(0);
-  bindChartHoverLeave(chart);
-  return chart;
-}
-
-/** 同步一个迷你饼图：rows 为空则隐藏该小节。cfg 额外提供 labelOf / valueOf。 */
-function syncMiniPie(key, section, rows, cfg) {
-  const wrap = section.wrap;
-  if (!hasChartLib() || !rows.length) {
-    if (pies[key]) {
-      pies[key].destroy();
-      pies[key] = null;
-    }
-    wrap.hidden = true;
-    return;
-  }
-  wrap.hidden = false;
-  if (!pies[key]) pies[key] = makeMiniPie(section.canvas, cfg);
-  const chart = pies[key];
-  const colors = rows.map((_, i) => colorFor(i));
-  chart.data.labels = rows.map((r) => cfg.labelOf(r));
-  chart.data.datasets[0].data = rows.map((r) => cfg.valueOf(r));
-  chart.data.datasets[0].backgroundColor = colors;
-  chart.data.datasets[0].hoverBackgroundColor = colors;
-  chart.$baseColors = [colors];
-  chart.$shares = rows;
-  chart.$hoverKey = "";
-  chart.update();
-  fillLegend(
-    section.legend,
-    rows.map((r, i) => ({
-      label: cfg.labelOf(r),
-      title: `${cfg.titleOf(r)}：${cfg.fmtValue(cfg.valueOf(r))}`,
-      color: colors[i],
-    }))
-  );
-}
-
-// 三联饼图的差异配置：模型 Token / 模型费用 / 来源
-const TOKEN_PIE_CFG = {
-  labelOf: (r) => shortModel(r.model),
-  valueOf: (r) => Math.round(r.tokens),
-  titleOf: (r) => r.model,
-  fmtValue: (v) => fmtTokens(v),
-  afterOf: (r) => (r.usd > 0 ? translate("trayPanel.equivalent", fmtUsd(r.usd)) : ""),
-};
-const COST_PIE_CFG = {
-  labelOf: (r) => shortModel(r.model),
-  valueOf: (r) => r.usd,
-  titleOf: (r) => r.model,
-  fmtValue: (v) => fmtUsd(v),
-  afterOf: (r) => (r.tokens > 0 ? `${fmtTokens(r.tokens)} tok` : ""),
-};
-const SOURCE_PIE_CFG = {
-  labelOf: (r) => r.name,
-  valueOf: (r) => Math.round(r.tokens),
-  titleOf: (r) => r.name,
-  fmtValue: (v) => fmtTokens(v),
-  afterOf: (r) => (Number.isFinite(r.usd) ? translate("trayPanel.equivalent", fmtUsd(r.usd)) : ""),
-};
-
 /** 所选日 24 小时 Token 堆叠柱：每账户一段，0:00 → 23:00 从左到右，与统计页单日视图一致。 */
 function makeHourlyStack(canvas, labels, datasets) {
-  const motion = chartMotion();
   const chart = new Chart(canvas, {
     type: "bar",
     data: { labels, datasets },
@@ -1020,8 +822,11 @@ function makeHourlyStack(canvas, labels, datasets) {
     options: {
       responsive: true,
       maintainAspectRatio: false,
-      animation: { duration: motion.duration, easing: motion.easing },
-      animations: motion.animations,
+      animation: { duration: chartAnimMs(520), easing: "easeOutQuart" },
+      animations: {
+        colors: { duration: chartAnimMs(150), easing: "easeOutQuad" },
+        borderWidth: { duration: chartAnimMs(150) },
+      },
       interaction: { mode: "nearest", intersect: true, axis: "xy" },
       onHover: onChartHover,
       plugins: {
@@ -1082,16 +887,15 @@ function makeHourlyStack(canvas, labels, datasets) {
     },
   });
   chart.$hoverKey = "";
-  chart.$hoverOpts = hoverOpts(2);
+  chart.$hoverOpts = { dim: 0.35, hitBorder: 2, stroke: cssVar("--chart-tick-strong") };
   bindChartHoverLeave(chart);
   return chart;
 }
 
 /** 所选日 24 小时堆叠柱：数据取各来源聚合结果的 hourly（按 date 取所选日），0:00 → 23:00 从左到右。 */
 function syncHourlyStack(sources, scope) {
-  const wrap = overviewDom.bar.wrap;
+  const wrap = el("#tray-hourly");
   const ymd = scope.ymd;
-  overviewDom.bar.label.textContent = translate("trayPanel.tokensByHour", scope.word);
   const hours = [];
   for (let h = 0; h <= 23; h += 1) hours.push(h);
   const labels = hours.map((h) => `${h}:00`);
@@ -1117,14 +921,14 @@ function syncHourlyStack(sources, scope) {
       skipNull: true,
     };
   });
-  if (!hasChartLib() || !list.length || !hasAny) {
+  if (typeof Chart === "undefined" || !hasAny) {
     if (hourlyStack) { hourlyStack.destroy(); hourlyStack = null; }
     wrap.hidden = true;
     return;
   }
   wrap.hidden = false;
   fillLegend(
-    overviewDom.bar.legend,
+    el("#tray-hourly-legend"),
     list.map((s, i) => ({ label: s.label, title: s.label, color: baseColors[i] }))
   );
   if (hourlyStack) {
@@ -1136,101 +940,98 @@ function syncHourlyStack(sources, scope) {
     hourlyStack.update();
     return;
   }
-  hourlyStack = makeHourlyStack(overviewDom.bar.canvas, labels, datasets);
+  hourlyStack = makeHourlyStack(el("#tray-hourly-canvas"), labels, datasets);
   hourlyStack.$baseColors = baseColors;
   hourlyStack.$dayWord = scope.tipWord;
 }
 
-function ensureOverviewDom() {
-  if (overviewDom) return;
-  const root = el("#tray-ov-body");
-  const total = document.createElement("div");
-  total.className = "tray-ov-total";
-  const tokens = document.createElement("span");
-  tokens.className = "tray-ov-tokens";
-  const usd = document.createElement("span");
-  usd.className = "tray-ov-usd";
-  total.append(tokens, usd);
-  // 图表顺序与统计页一致：24 小时柱在上（图例横排在图下），下方三个饼图三等分并排（各带竖排图例）；
-  // 柱图标题随所选日更新
-  const bar = chartSection(translate("trayPanel.todaySTokensByHour"), 128, { legendRow: true });
-  bar.wrap.hidden = true;
-  const tokenPie = chartSection(translate("trayPanel.tokensByModel"), 104);
-  tokenPie.wrap.hidden = true;
-  const costPie = chartSection(translate("trayPanel.costByModel"), 104);
-  costPie.wrap.hidden = true;
-  const sourcePie = chartSection(translate("pricing.source"), 104);
-  sourcePie.wrap.hidden = true;
-  const pieRow = document.createElement("div");
-  pieRow.className = "tray-pie-row";
-  pieRow.append(tokenPie.wrap, costPie.wrap, sourcePie.wrap);
-  const rows = document.createElement("div");
-  rows.className = "tray-ov-rows";
-  root.replaceChildren(total, bar.wrap, pieRow, rows);
-  overviewDom = { tokens, usd, rows, tokenPie, costPie, sourcePie, pieRow, bar };
+function amountCell(value, total, format, exact = format) {
+  const cell = document.createElement("td");
+  const amount = document.createElement("span");
+  amount.className = "tray-amount";
+  amount.textContent = format(value);
+  cell.title = exact(value);
+  cell.append(amount);
+  const share = fmtShare(value, total);
+  if (share) {
+    const percent = document.createElement("small");
+    percent.className = "tray-share";
+    percent.textContent = share;
+    cell.append(percent);
+  }
+  return cell;
+}
+
+function renderBreakdown(section, rows) {
+  section.hidden = !rows.length;
+  const comparable = rows.filter(row => row.tokens > 0 || row.usd > 0).length > 1;
+  const tokens = comparable ? rows.reduce((sum, row) => sum + row.tokens, 0) : 0;
+  const usd = comparable ? rows.reduce((sum, row) => sum + row.usd, 0) : 0;
+  const strip = section.querySelector(".tray-model-strip");
+  const segments = [];
+  const tableRows = rows.map((row, index) => {
+    const tr = document.createElement("tr");
+    const heading = document.createElement("th");
+    heading.scope = "row";
+    const label = document.createElement("span");
+    label.className = "tray-row-label";
+    const marker = document.createElement("span");
+    marker.className = "tray-row-marker";
+    marker.hidden = !!row.empty;
+    marker.setAttribute("aria-hidden", "true");
+    const color = colorFor(index);
+    marker.style.backgroundColor = color;
+    const name = document.createElement("span");
+    name.className = "tray-row-name";
+    name.title = name.textContent = row.name;
+    label.append(marker, name);
+    heading.append(label);
+    if (row.error) {
+      const error = document.createElement("div");
+      error.className = "tray-ov-err";
+      error.title = error.textContent = row.error;
+      heading.append(error);
+    }
+    tr.append(heading, amountCell(row.empty ? null : row.tokens, tokens, fmtTokens, fmtInt),
+      amountCell(row.empty ? null : row.usd, usd, fmtUsd));
+    if (strip && row.tokens > 0) {
+      const segment = document.createElement("span");
+      segment.style.flexGrow = String(row.tokens);
+      segment.style.backgroundColor = color;
+      segment.title = [row.name, fmtInt(row.tokens), fmtShare(row.tokens, tokens)].filter(Boolean).join(" · ");
+      segments.push(segment);
+    }
+    return tr;
+  });
+  section.querySelector("tbody").replaceChildren(...tableRows);
+  if (strip) {
+    strip.closest("tr").hidden = segments.length < 2;
+    strip.replaceChildren(...segments);
+  }
 }
 
 function renderOverview(data, statAtMs, scope) {
-  const hasChart = (data.hourlySources || []).some((s) => (s.hourly || []).some((r) => r && r.tokens > 0))
-    || (data.modelTokenShares || []).some((m) => m && m.tokens > 0)
-    || (data.modelCostShares || []).some((m) => m && m.usd > 0);
-  if (!data.rows.length && !hasChart) {
+  if (!data.rows.length) {
     overviewTip(translate("trayPanel.noUsageData"), statAtMs);
     return;
   }
-  ensureOverviewDom();
-  overviewDom.tokens.textContent = fmtTokens(data.totalTokens);
-  overviewDom.tokens.title = fmtInt(data.totalTokens);
-  overviewDom.usd.textContent = fmtUsd(data.totalUsd);
+  el("#tray-ov-empty").hidden = true;
+  el("#tray-ov-report").hidden = false;
+  const tokens = el(".tray-ov-tokens");
+  tokens.textContent = fmtTokens(data.totalTokens);
+  tokens.title = fmtInt(data.totalTokens);
+  const cost = el(".tray-ov-usd");
+  cost.title = cost.textContent = fmtUsd(data.totalUsd);
 
-  const shares = data.rows.filter((r) => r.tokens > 0 && !r.empty);
-  // 图表异常不得中断总览渲染（数字与来源明细仍要照常更新），
-  // 失败时销毁实例（含孤儿注册），下轮渲染自动重建。
   try {
-    syncHourlyStack(data.hourlySources || [], scope);
-    syncMiniPie("modelToken", overviewDom.tokenPie, data.modelTokenShares || [], TOKEN_PIE_CFG);
-    syncMiniPie("modelCost", overviewDom.costPie, data.modelCostShares || [], COST_PIE_CFG);
-    syncMiniPie("source", overviewDom.sourcePie, shares, SOURCE_PIE_CFG);
+    syncHourlyStack(data.hourlySources, scope);
   } catch (error) {
     console.error(translate("trayPanel.trayChartRenderingFailedResettingChart"), error);
-    destroyCharts();
+    destroyHourlyChart();
+    el("#tray-hourly").hidden = true;
   }
-  // 三个饼图全空时整行收起，避免残留空隙
-  overviewDom.pieRow.hidden =
-    overviewDom.tokenPie.wrap.hidden && overviewDom.costPie.wrap.hidden && overviewDom.sourcePie.wrap.hidden;
-
-  overviewDom.rows.replaceChildren();
-  for (const r of data.rows) {
-    const row = document.createElement("div");
-    row.className = "tray-ov-row";
-    const main = document.createElement("div");
-    main.className = "tray-ov-main";
-    const name = document.createElement("span");
-    name.className = "tray-ov-name";
-    name.textContent = r.name;
-    name.title = r.name;
-    main.append(name);
-    if (r.error != null) {
-      row.classList.add("bad");
-      row.title = r.error;
-      const err = document.createElement("div");
-      err.className = "tray-ov-err";
-      err.textContent = r.error;
-      main.append(err);
-    }
-    const val = document.createElement("span");
-    val.className = "tray-ov-val";
-    if (r.empty) {
-      val.textContent = "—";
-    } else {
-      val.textContent = `${fmtTokens(r.tokens)} · ${fmtUsd(r.usd)}`;
-      val.title = fmtInt(r.tokens);
-    }
-    row.append(main, val);
-    overviewDom.rows.append(row);
-  }
-
-  // 数据时间放在总览头部（「今日已用 · 更新于 HH:MM」），进行中提示由 syncOverviewLoading 负责
+  renderBreakdown(el("#tray-models"), data.models);
+  renderBreakdown(el("#tray-sources"), data.rows);
   setOverviewUpdated(statAtMs);
   syncOverviewLoading();
 }
@@ -1278,7 +1079,7 @@ function buildOverviewData(scope, fetchErrors = new Map()) {
   const ymd = scope.ymd;
   const peek = dayPeekers(scope);
   const cursorAccounts = accounts.filter((a) => a.kind === "cursor" || a.kind === "opencode");
-  const entries = []; // { row, hourlySource, modelSource }
+  const entries = []; // 每个来源的明细行、小时序列和模型用量。
   // 数据时间取所有拿到数据的来源（与当天有没有用量无关），但不计本轮拉取失败与已失效的账户：
   // 它们的缓存时间永远不再前进，计入会把「更新于」拖回很久以前，与实际刷新不符
   const ats = [];
@@ -1308,7 +1109,7 @@ function buildOverviewData(scope, fetchErrors = new Map()) {
         label,
         hourly: pickHourly(dayHit && dayHit.entry.agg, seriesHit && seriesHit.entry.agg),
       },
-      modelSource: { id: a.id, label, models: modelsOnDay(sliceAgg, ymd, sliceKey) },
+      models: modelsOnDay(sliceAgg, ymd, sliceKey),
     });
   }
 
@@ -1325,7 +1126,7 @@ function buildOverviewData(scope, fetchErrors = new Map()) {
     entries.push({
       row: { id: record.accountId, name: label, tokens: slice.tokens, usd: slice.usd },
       hourlySource: { label, hourly: pickHourly(hit.agg, null) },
-      modelSource: { id: record.accountId, label, models: modelsOnDay(hit.agg, ymd, scope.aggKey) },
+      models: modelsOnDay(hit.agg, ymd, scope.aggKey),
     });
   }
 
@@ -1348,22 +1149,20 @@ function buildOverviewData(scope, fetchErrors = new Map()) {
           scanSeries && scanSeries.entry.scan.aggregate
         ),
       },
-      modelSource: { id, label: name, models: modelsOnDay(agg, ymd, hit.rangeKey) },
+      models: modelsOnDay(agg, ymd, hit.rangeKey),
     });
   };
   pushScanEntry("local", "ChatGPT", peek.scan(""), peek.scanSeries(""));
   pushScanEntry("local-claude", translate("trayPanel.localClaude"), peek.claude(""), peek.claudeSeries(""));
 
   entries.sort((a, b) => b.row.tokens - a.row.tokens);
-  const modelTotals = mergeModelTotals(entries.map((e) => e.modelSource.models));
   return {
     data: {
       totalTokens,
       totalUsd,
       rows: entries.map((e) => e.row),
       hourlySources: entries.map((e) => e.hourlySource),
-      modelTokenShares: topModelShares(modelTotals, "tokens"),
-      modelCostShares: topModelShares(modelTotals, "usd"),
+      models: trayModelRows(entries.map(entry => entry.models)),
     },
     at: ats.length ? Math.min(...ats) : 0,
   };
@@ -1498,8 +1297,8 @@ async function loadOverviewInner({ force = false, viewing = false } = {}) {
 
   if (!jobs.length) return;
   overviewLoading = true;
-  syncHeaderRefresh();
-  if (!cached.data.rows.length && !overviewDom) overviewTip(translate("trayPanel.calculatingUsageFor", scope.word), cached.at);
+  updateRefreshButton();
+  if (!cached.data.rows.length && el("#tray-ov-report").hidden) overviewTip(translate("trayPanel.calculatingUsageFor", scope.word), cached.at);
   try {
     // 各来源完成后分别重绘，本机统计不必等其它来源或服务器网络请求。
     await Promise.allSettled(jobs.map((job) => job.finally(() => {
@@ -1510,7 +1309,7 @@ async function loadOverviewInner({ force = false, viewing = false } = {}) {
     })));
   } finally {
     overviewLoading = false;
-    syncHeaderRefresh();
+    updateRefreshButton();
   }
 }
 
@@ -1795,7 +1594,7 @@ async function doSwitch(id) {
 /* ---------- 初始化 ---------- */
 
 setupDesktopGuards();
-mountSyncProgress(el("#tray-sync-progress"), { compact: true });
+initTraySyncStatus();
 // 账户标签页和总览都同步 GPT 用量并刷新账户；总览同时重算所选日的其它来源。
 // （账户状态刷新会广播 accounts-changed，主窗口据此按其当前跨度预取用量，各处数据一并更新）
 rowOrder = initRowOrder(el("#tray-list"), {
@@ -1862,7 +1661,7 @@ listen("usage-archive-changed", () => {
 }).catch(() => {
   /* 非 Tauri 环境无事件桥 */
 });
-// 任何窗口发起的账户刷新开始 / 结束：同步行内「刷新中」动画、头部刷新按钮与总览进行中提示
+// 账户刷新事件同时更新行内动画、底栏按钮和总览状态。
 listen("account-refreshing", (event) => {
   const payload = event.payload || {};
   const id = String(payload.id || "");
@@ -1901,10 +1700,10 @@ function scheduleOverviewFromCache(key) {
 window.addEventListener("uilanguagechange", () => {
   render();
   applyDayHead();
-  syncHeaderRefresh();
+  updateRefreshButton();
   updateNotice(lastUpdateView);
   if (trayTab === "overview") {
-    teardownOverview();
+    destroyHourlyChart();
     const scope = dayScope();
     const next = buildOverviewData(scope, overviewErrors);
     applyOverviewErrors(next.data, overviewErrors, accounts.filter((a) => a.kind === "cursor" || a.kind === "opencode"));

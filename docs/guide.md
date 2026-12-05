@@ -133,7 +133,12 @@ OpenCode V2 uses its own CLI to authorize the selected workspace.
 On Linux, choose **Account panel**, **Show main window**, or **Quit** from the tray menu.
 When the desktop has no tray host, silent autostart shows the main window and closing it exits.
 On Windows and macOS, click the tray icon to check quotas, switch accounts, or see today's usage.
-Double-click to reopen the main window. Closing the main window leaves scheduled refresh running.
+Use the header to switch between **Overview** and **Accounts** or choose a day. The overview shows
+total tokens and equivalent cost, followed by hourly usage and breakdowns by model and source.
+The model table lists the five leading models by each metric and groups the rest under **Other**.
+Use the footer to refresh or open the main window. During a sync, the action and counts take the
+place of the update time. Hover for details. Double-click the tray icon to open the main window.
+Closing the main window leaves scheduled refresh running.
 Choose **Quit** from the tray menu to exit.
 
 ## Configuration and Data

@@ -26,6 +26,7 @@
         overflow: hidden;
       }
       .tray-panel {
+        --tray-footer-height: 40px;
         position: relative; /* 悬浮提示条的定位基准 */
         display: flex;
         flex-direction: column;
@@ -36,44 +37,60 @@
         overflow: hidden;
       }
       .tray-head {
-        display: grid;
-        grid-template-columns: auto minmax(0, 1fr) auto;
-        align-items: center;
-        gap: 10px;
-        padding: 5px 14px;
-        border-bottom: 1px solid var(--border);
-        flex-shrink: 0;
+        display: flex; align-items: center; justify-content: space-between; gap: 12px;
+        min-height: 44px; padding: 0 16px; border-bottom: 1px solid var(--border); flex: none;
       }
-      .tray-title { font-size: 13.5px; font-weight: 650; color: var(--text-strong); }
-      .tray-tools { display: flex; gap: 6px; }
-      /* 为进度条和四行文字预留空间，标题换行或进度收起时标签栏保持原位。 */
-      .tray-sync-slot { position: relative; height: 7.5em; min-width: 0; }
-      #tray-sync-progress { position: absolute; inset: 0; }
-      #tray-sync-progress .sync-progress-line { flex-wrap: wrap; row-gap: 0; }
-      /* 总览与混排账户列表共用面板。 */
-      .tray-tabs {
-        position: relative;
-        display: flex;
-        gap: 2px;
-        padding: 0 8px;
-        border-bottom: 1px solid var(--border);
-        flex-shrink: 0;
-      }
+      .tray-tabs { display: flex; align-self: stretch; gap: 18px; min-width: 0; }
       .tray-tab {
-        background: transparent;
-        border: none;
-        border-bottom: 2px solid transparent;
-        margin-bottom: -1px; /* 让 active 下划线盖住 tab 栏底边 */
-        color: var(--muted);
-        padding: 7px 10px 6px;
-        font-family: inherit;
-        font-size: 12px;
-        font-weight: 550;
-        cursor: pointer;
-        transition: color 0.15s, border-color 0.15s;
+        position: relative; min-width: 0; padding: 0 1px; border: 0; background: transparent;
+        color: var(--muted); font: 600 14px/1.2 var(--font-sans); cursor: pointer;
+        overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
       }
-      .tray-tab:hover { color: var(--text-strong); }
-      .tray-tab.active { color: var(--accent); border-bottom-color: var(--accent); }
+      .tray-tab:hover, .tray-tab.active { color: var(--text-strong); }
+      .tray-tab::after {
+        content: ""; position: absolute; bottom: 0; left: 1px; width: 19px; height: 2px;
+        border-radius: 2px; background: var(--accent-gradient); transform: scaleX(0);
+        transform-origin: left; transition: transform 160ms ease;
+      }
+      .tray-tab.active::after { transform: scaleX(1); }
+      .tray-head .icon-action, .tray-tools .icon-action { border-color: transparent; }
+      .tray-head .icon-action:hover:not(:disabled), .tray-tools .icon-action:hover:not(:disabled) { background: var(--surface-2); }
+      #tray-add, #tray-open { width: auto; gap: 5px; padding-inline: 5px; font: 500 11px/1.2 var(--font-sans); }
+      .tray-day { display: inline-flex; align-items: center; gap: 2px; }
+      .tray-day-label {
+        min-width: 4.2em; text-align: center; font-size: 12px; font-variant-numeric: tabular-nums;
+        white-space: nowrap; color: var(--text);
+      }
+      .tray-footer {
+        position: relative; z-index: 60; flex: none; height: var(--tray-footer-height);
+        display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 7px;
+        padding: 0 12px; border-top: 1px solid var(--border); background: var(--well);
+      }
+      .tray-tools { grid-area: 1 / 2; display: flex; align-items: center; gap: 4px; }
+      .tray-tools .icon-action + .icon-action { margin-left: 0; }
+      .tray-footer-meta, #tray-sync-badge { grid-area: 1 / 1; min-width: 0; }
+      .tray-footer-meta { padding-inline-start: 4px; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+      #tray-sync-badge:not([hidden]) + .tray-footer-meta { display: none; }
+      #tray-ov-updated, #tray-ov-loading-text, #tray-account-count { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+      #tray-ov-updated, #tray-account-count { display: block; }
+      #tray-ov-loading { display: flex; align-items: center; gap: 5px; }
+      #tray-ov-loading .spinner { width: 10px; height: 10px; }
+      #tray-ov-loading:not([hidden]) + #tray-ov-updated { display: none; }
+      #tray-sync-toggle {
+        display: grid; grid-template-columns: minmax(0, 1fr); align-content: center;
+        justify-items: start; gap: 0; inline-size: 100%; height: 33px; padding: 0 4px;
+        border: 0; background: transparent; color: var(--text); text-align: start;
+      }
+      #tray-sync-badge.show-rail > #tray-sync-toggle[aria-expanded="false"] { padding-inline-start: 55px; }
+      #tray-sync-badge > .usage-sync-flyout.is-compact { inset: 50% auto auto 4px; width: 41px; transform: translateY(-50%); }
+      #tray-sync-toggle > span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      #tray-sync-toggle .usage-sync-label { font-size: 11.5px; font-weight: 600; line-height: 15px; }
+      #tray-sync-toggle .usage-sync-quantity { font-size: 10.5px; line-height: 13px; }
+      #tray-sync-toggle .tray-sync-heading,
+      #tray-sync-toggle[aria-expanded="true"] > :not(.tray-sync-heading) { display: none; }
+      #tray-sync-toggle[aria-expanded="true"] .tray-sync-heading { display: block; color: var(--accent); font-weight: 600; }
+      #tray-sync-badge[data-state="error"] .usage-sync-label { color: var(--bad); }
+      #tray-sync-badge[data-state="success"] .usage-sync-label::before { content: "✓"; margin-inline-end: 4px; color: var(--ok); }
       .tray-list { flex: 1; overflow-y: auto; padding: 5px 0; }
       .tray-row {
         display: flex;
@@ -145,7 +162,7 @@
       .tray-bar.q-ok .tray-bar-val { color: var(--ok); }
       .tray-bar.q-warn .tray-bar-val { color: var(--warn); }
       .tray-bar.q-low .tray-bar-val { color: var(--bad); }
-      /* 刷新 + 切换：上下排列，按钮与标题栏复用同一尺寸，保证相同图标的像素对齐一致 */
+      /* 行内刷新和切换按钮沿用托盘的图标尺寸。 */
       .tray-actions {
         display: flex;
         flex-direction: column;
@@ -154,95 +171,52 @@
       }
       .tray-actions .icon-action + .icon-action { margin-left: 0; }
       .tray-empty { padding: 28px 16px; text-align: center; color: var(--muted); font-size: 12.5px; }
-      /* 总览页：所选日（今天 / 昨天）用量合计 + 分来源明细 */
-      .tray-overview { flex: 1; overflow-y: auto; padding: 12px 14px; }
-      .tray-ov-label { font-size: 11px; color: var(--muted); }
-      .tray-ov-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-      /* 统计日标签 + 数据时间并排：「今日已用 · 更新于 12:34」，过期带「（缓存）」；
-         标签不折行，空间不足时只截断数据时间 */
-      .tray-ov-head-left { display: flex; align-items: baseline; gap: 8px; flex: 1 1 auto; min-width: 0; overflow: hidden; }
-      .tray-ov-head-left .tray-ov-label { white-space: nowrap; flex-shrink: 0; }
-      .tray-ov-updated {
-        min-width: 0;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        font-size: 11px;
-        color: var(--faint);
-        white-space: nowrap;
-        font-variant-numeric: tabular-nums;
+      .tray-overview { flex: 1; min-height: 0; overflow-y: auto; padding: 0 16px 14px; }
+      #tray-ov-report { display: grid; gap: 16px; }
+      .tray-metrics {
+        display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
+        gap: 12px; margin: 0; padding: 15px 0 13px; border-bottom: 1px solid var(--border);
       }
-      .tray-ov-updated::before { content: "·"; margin-right: 8px; }
-      /* 进行中胶囊沿用主窗口样式，但避开顶部标题栏与 tab 栏，缩小一号 */
-      .tray-panel .loading-float { position: absolute; top: calc(100% + 5px); padding: 6px 12px 6px 10px; font-size: 12px; }
-      .tray-panel .loading-float .spinner { width: 12px; height: 12px; }
-      /* 统计日导航：前一天 / 后一天箭头夹着日期文字，按钮复用标题栏图标按钮尺寸 */
-      .tray-day { display: inline-flex; align-items: center; gap: 2px; flex-shrink: 0; }
-      .tray-day .icon-action + .tray-day-label { margin-left: 0; }
-      .tray-day-label {
-        min-width: 6em;
-        text-align: center;
-        font-size: 11.5px;
-        font-weight: 600;
-        color: var(--text-strong);
-        font-variant-numeric: tabular-nums;
-        white-space: nowrap;
+      .tray-metrics > div { display: flex; flex-direction: column; min-width: 0; }
+      .tray-metrics dt { font-size: 11px; color: var(--muted); }
+      .tray-metrics dd {
+        margin: auto 0 0; padding-top: 3px; line-height: 1.15; letter-spacing: -.025em;
+        font-variant-numeric: tabular-nums; overflow-wrap: anywhere; color: var(--text-strong);
       }
-      /* 图表图例：色块 + 名称，饼图下方竖排、柱图下方横排换行；超长名称省略，悬停看全名 */
+      .tray-ov-tokens { font-size: clamp(24px, 7.5vw, 32px); font-weight: 650; }
+      .tray-ov-usd { font-size: clamp(18px, 5.2vw, 22px); font-weight: 550; }
+      .tray-metrics > div:last-child { padding-inline-start: 16px; border-inline-start: 1px solid var(--border); }
+      .tray-chart-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 7px; }
+      .tray-chart-head h3 { flex: none; margin: 0; font-size: 12px; font-weight: 600; color: var(--text); }
+      .tray-chart-box { position: relative; height: 124px; }
       .tray-legend {
-        list-style: none;
-        margin: 6px 0 0;
-        padding: 0;
-        display: flex;
-        flex-direction: column;
-        gap: 3px;
-        font-size: 10px;
-        color: var(--muted);
+        display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 2px 8px; min-width: 0;
+        list-style: none; margin: 0; padding: 0; font-size: 10px; color: var(--muted);
       }
-      .tray-legend li { display: flex; align-items: center; gap: 5px; min-width: 0; }
-      .tray-legend-swatch { width: 8px; height: 8px; border-radius: 2px; flex-shrink: 0; }
-      .tray-legend-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-      .tray-legend-row { flex-direction: row; flex-wrap: wrap; gap: 3px 12px; }
-      .tray-legend-row li { max-width: calc(50% - 6px); }
-      .tray-ov-total { display: flex; align-items: baseline; gap: 8px; margin-top: 3px; }
-      .tray-ov-tokens { font-size: 22px; font-weight: 700; color: var(--text-strong); font-variant-numeric: tabular-nums; }
-      .tray-ov-usd { font-size: 12.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
-      .tray-ov-rows { margin-top: 12px; border-top: 1px solid var(--border); }
-      .tray-ov-row {
-        display: flex;
-        align-items: flex-start;
-        justify-content: space-between;
-        gap: 10px;
-        padding: 7px 0;
-        border-bottom: 1px solid var(--border);
-        font-size: 12px;
+      .tray-legend li, .tray-row-label { display: flex; align-items: center; gap: 6px; min-width: 0; }
+      .tray-legend li { max-width: 100%; }
+      .tray-legend-swatch, .tray-row-marker { width: 6px; height: 6px; flex: none; border-radius: 50%; }
+      .tray-legend-label, .tray-row-name, .tray-amount {
+        min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
       }
-      .tray-ov-main { min-width: 0; flex: 1; overflow: hidden; }
-      .tray-ov-name {
-        display: block;
-        width: 100%;
-        min-width: 0;
-        max-width: 100%;
-        color: var(--text-strong);
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
+      .tray-breakdown { table-layout: fixed; font-size: 12px; }
+      .tray-breakdown thead th {
+        position: static; padding: 0 0 5px 5px; border: 0; background: transparent; text-align: end;
+        font-size: 10.5px; font-weight: 500; color: var(--muted); letter-spacing: 0;
+        overflow: hidden; text-overflow: ellipsis;
       }
-      .tray-ov-err {
-        margin-top: 2px;
-        font-size: 11px;
-        color: var(--bad);
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
+      .tray-breakdown thead th:first-child {
+        width: 43%; padding-inline-start: 0; text-align: start; font-size: 12px; font-weight: 650; color: var(--text-strong);
       }
-      .tray-ov-val { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; flex-shrink: 0; }
-      /* 图表区：标题小字 + 定高画布容器（Chart.js responsive 需要相对定位的父级） */
-      .tray-chart { margin-top: 14px; }
-      .tray-chart .tray-ov-label { margin-bottom: 7px; }
-      .tray-chart-box { position: relative; }
-      /* 三联迷你饼图：等宽并排（模型 Token / 模型费用 / 来源），行内小节不再各自留顶距 */
-      .tray-pie-row { display: flex; gap: 8px; margin-top: 14px; }
-      .tray-pie-row .tray-chart { flex: 1; min-width: 0; margin-top: 0; }
+      .tray-breakdown tbody th, .tray-breakdown tbody td { padding: 5px 0 5px 5px; border: 0; vertical-align: middle; }
+      .tray-breakdown tbody th { padding-inline-start: 0; text-align: start; font-weight: 500; }
+      .tray-breakdown tbody td { text-align: end; font-variant-numeric: tabular-nums; }
+      .tray-amount, .tray-share { display: block; line-height: 1.35; }
+      .tray-share { font-size: 10px; color: var(--muted); }
+      .tray-model-mix td { padding: 0 0 4px; }
+      .tray-model-strip { display: flex; gap: 2px; height: 4px; border-radius: 4px; overflow: hidden; }
+      .tray-ov-err { margin-top: 2px; color: var(--bad); font-size: 11px; font-weight: 400; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      #tray-sources { border-top: 1px solid var(--border); padding-top: 10px; }
       .tray-chart-tooltip {
         position: fixed;
         z-index: 80;
@@ -266,7 +240,7 @@
         position: absolute;
         left: 12px;
         right: 12px;
-        bottom: 12px;
+        bottom: calc(var(--tray-footer-height) + 8px);
         z-index: 50;
         display: flex;
         align-items: center;
@@ -350,51 +324,84 @@
   </head>
   <body>
     <div class="tray-panel">
-      <div class="tray-head">
-        <span class="tray-title" data-i18n="tray.accounts"></span>
-        <div class="tray-sync-slot"><div id="tray-sync-progress" hidden></div></div>
-        <div class="tray-tools">
-          <button id="tray-add" class="icon-action" type="button" hidden data-i18n-title="accounts.add" data-i18n-aria-label="accounts.add">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+      <header class="tray-head">
+        <div class="tray-tabs" role="group" data-i18n-aria-label="tray.title">
+          <button type="button" class="tray-tab active" data-tab="overview" aria-pressed="true" data-i18n="tray.overview"></button>
+          <button type="button" class="tray-tab" data-tab="accounts" aria-pressed="false" data-i18n="tray.accounts"></button>
+        </div>
+        <div id="tray-day-picker" class="tray-day" role="group" data-i18n-aria-label="tray.usageDate">
+          <button id="tray-day-prev" class="icon-action" type="button" data-i18n-title="tray.previousDay" data-i18n-aria-label="tray.previousDay">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
           </button>
+          <span id="tray-day-label" class="tray-day-label" data-i18n="usage.today"></span>
+          <button id="tray-day-next" class="icon-action" type="button" disabled data-i18n-title="tray.nextDay" data-i18n-aria-label="tray.nextDay">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+          </button>
+        </div>
+        <button id="tray-add" class="icon-action" type="button" hidden data-i18n-title="accounts.add">
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+          <span data-i18n="accounts.add"></span>
+        </button>
+      </header>
+      <button id="tray-update-notice" class="secondary" type="button" hidden></button>
+      <div id="tray-list" class="tray-list"></div>
+      <div id="tray-overview" class="tray-overview" hidden>
+        <div id="tray-ov-empty" class="tray-empty" data-i18n="tray.calculatingTodaySUsage"></div>
+        <div id="tray-ov-report" hidden>
+          <dl class="tray-metrics">
+            <div><dt data-i18n="usage.totalTokens"></dt><dd class="tray-ov-tokens">—</dd></div>
+            <div><dt data-i18n="usage.equivalentCost"></dt><dd class="tray-ov-usd">—</dd></div>
+          </dl>
+          <section id="tray-hourly" aria-labelledby="tray-hourly-heading" hidden>
+            <div class="tray-chart-head">
+              <h3 id="tray-hourly-heading" data-i18n="tray.hourlyTokens"></h3>
+              <ul id="tray-hourly-legend" class="tray-legend" hidden></ul>
+            </div>
+            <div class="tray-chart-box"><canvas id="tray-hourly-canvas" role="img" data-i18n-aria-label="tray.hourlyTokens"></canvas></div>
+          </section>
+          <table id="tray-models" class="tray-breakdown" aria-labelledby="tray-model-heading" hidden>
+            <thead>
+              <tr><th id="tray-model-heading" scope="col" data-i18n="usage.model"></th><th scope="col" data-i18n="tray.tokens"></th><th scope="col" data-i18n="usage.equivalentCost"></th></tr>
+              <tr class="tray-model-mix" aria-hidden="true" hidden><td colspan="3"><div class="tray-model-strip"></div></td></tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+          <div id="tray-sources" hidden>
+            <table class="tray-breakdown" aria-labelledby="tray-source-heading">
+              <thead><tr><th id="tray-source-heading" scope="col" data-i18n="pricing.source"></th><th scope="col" data-i18n="tray.tokens"></th><th scope="col" data-i18n="usage.equivalentCost"></th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+      <footer class="tray-footer">
+        <div id="tray-sync-badge" class="usage-sync-badge" hidden>
+          <button id="tray-sync-toggle" class="usage-sync-toggle" type="button" aria-expanded="false" aria-controls="tray-sync-readout">
+            <span class="usage-sync-label" aria-live="polite" aria-atomic="true"></span>
+            <span class="usage-sync-quantity" hidden></span>
+            <span class="tray-sync-heading" aria-hidden="true" data-i18n="settings.gptUsageSync"></span>
+          </button>
+          <div class="usage-sync-flyout is-compact"><div id="tray-sync-progress" hidden></div></div>
+        </div>
+        <div class="tray-footer-meta">
+          <div id="tray-overview-meta">
+            <span id="tray-ov-loading" role="status" hidden>
+              <span class="spinner" aria-hidden="true"></span><span id="tray-ov-loading-text" data-i18n="usage.calculating"></span>
+            </span>
+            <span id="tray-ov-updated" hidden></span>
+          </div>
+          <span id="tray-account-count" hidden></span>
+        </div>
+        <div class="tray-tools">
           <button id="tray-refresh" class="icon-action" type="button" data-i18n-title="tray.refreshAll" data-i18n-aria-label="tray.refreshAll">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
           </button>
-          <button id="tray-open" class="icon-action" type="button" data-i18n-title="tray.openMainWindow" data-i18n-aria-label="tray.openMainWindow">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+          <button id="tray-open" class="icon-action" type="button" data-i18n-title="tray.openMainWindow">
+            <span data-i18n="tray.openMainWindow"></span>
+            <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
           </button>
         </div>
-      </div>
-      <button id="tray-update-notice" class="secondary" type="button" hidden></button>
-      <div class="tray-tabs">
-        <button type="button" class="tray-tab active" data-tab="overview" data-i18n="tray.overview"></button>
-        <button type="button" class="tray-tab" data-tab="accounts" data-i18n="tray.accounts"></button>
-        <div id="tray-ov-loading" class="loading-float" role="status" hidden>
-          <span class="spinner" aria-hidden="true"></span><span id="tray-ov-loading-text" data-i18n="usage.calculating"></span>
-        </div>
-      </div>
-      <div id="tray-list" class="tray-list"></div>
-      <div id="tray-overview" class="tray-overview" hidden>
-        <!-- 头部常驻：统计日标签 + 数据时间（更新于 HH:MM）+ 按天前后滑动的日期导航；下方 body 由脚本整体重建 -->
-        <div class="tray-ov-head">
-          <div class="tray-ov-head-left">
-            <span id="tray-ov-label" class="tray-ov-label" data-i18n="tray.usedToday"></span>
-            <span id="tray-ov-updated" class="tray-ov-updated" hidden></span>
-          </div>
-          <div class="tray-day" role="group" data-i18n-aria-label="tray.usageDate">
-            <button id="tray-day-prev" class="icon-action" type="button" data-i18n-title="tray.previousDay" data-i18n-aria-label="tray.previousDay">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
-            </button>
-            <span id="tray-day-label" class="tray-day-label" data-i18n="usage.today"></span>
-            <button id="tray-day-next" class="icon-action" type="button" disabled data-i18n-title="tray.nextDay" data-i18n-aria-label="tray.nextDay">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
-            </button>
-          </div>
-        </div>
-        <div id="tray-ov-body">
-          <div class="tray-empty" data-i18n="tray.calculatingTodaySUsage"></div>
-        </div>
-      </div>
+      </footer>
       <p id="tray-status" class="tray-status" hidden></p>
     </div>
     <!-- 切换账户弹窗：确认 / 分步进度 / 结果三个阶段复用同一张卡片 -->

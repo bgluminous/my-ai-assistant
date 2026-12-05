@@ -9,14 +9,14 @@ import { parseHTML } from "linkedom";
 
 const source = await readFile(new URL("../src/usage_sync.js", import.meta.url), "utf8");
 const html = await readFile(new URL("../src/index.html", import.meta.url), "utf8");
-const ids = new Set([...html.matchAll(/id="([^"]+)"/g)].map((m) => `#${m[1]}`));
-async function fixture(state = "idle", configOverrides = {}) {
+const trayHtml = await readFile(new URL("../src/tray.html", import.meta.url), "utf8");
+async function fixture(state = "idle", configOverrides = {}, markup = html) {
   const requests = [];
   const listeners = new Map();
-  const { document } = parseHTML(html);
+  const { document } = parseHTML(markup);
   function el(id) {
-    assert(ids.has(id), `Unknown HTML element ${id}`);
     const node = document.querySelector(id);
+    assert.ok(node, `Unknown HTML element ${id}`);
     if (!node.handlers) {
       node.handlers = new Map();
       const listen = node.addEventListener.bind(node);
@@ -32,7 +32,10 @@ async function fixture(state = "idle", configOverrides = {}) {
     sourceHome: "", deviceName: "设备 A", useProxy: true, ...configOverrides,
   };
   const status = { state, pendingRecords: 2, lastSuccessAt: null, error: state === "paused" ? "sync_forbidden" : null };
-  const context = vm.createContext({ window: document.defaultView, document, setTimeout, clearTimeout });
+  const context = vm.createContext({
+    window: document.defaultView, document, setTimeout, clearTimeout, CustomEvent: document.defaultView.CustomEvent,
+    navigator: { languages: ["zh-CN"] }, localStorage: { setItem() {} },
+  });
   const shared = new vm.SyntheticModule(["el", "invoke", "listen", "fillStatus", "resetError", "copyText", "toast"], function () {
     this.setExport("el", el);
     this.setExport("invoke", async (command, args) => {
@@ -71,12 +74,48 @@ async function fixture(state = "idle", configOverrides = {}) {
   });
   await module.evaluate();
   const api = module.namespace;
-  api.initSyncSettings();
-  await api.loadSyncSettings();
+  if (markup === trayHtml) {
+    api.initTraySyncStatus();
+    await api.refreshSyncStatus();
+  } else {
+    api.initSyncSettings();
+    await api.loadSyncSettings();
+  }
   requests.length = 0;
-  return { api, el, requests, document, click: (id) => el(id).handlers.get("click")(),
+  return { api, el, requests, document, setLanguage: language.namespace.setLanguage, click: (id) => el(id).handlers.get("click")(),
     send: next => listeners.get("codex-usage-sync-status")({ payload: next }) };
 }
+
+test("tray navigation stays in the header and the footer hides the whole sync badge on expiry", async () => {
+  const f = await fixture("idle", {}, trayHtml);
+  const badge = f.el("#tray-sync-badge"), button = f.el("#tray-sync-toggle");
+  const header = f.el(".tray-head"), footer = f.el(".tray-footer"), progress = f.el("#tray-sync-progress");
+  assert.ok(header.contains(f.el(".tray-tabs")) && header.contains(f.el("#tray-day-picker")) && header.contains(f.el("#tray-add")));
+  assert.equal(badge.parentElement, footer);
+  assert.ok(footer.contains(f.el("#tray-ov-updated")) && footer.contains(f.el("#tray-refresh")) && footer.contains(f.el("#tray-open")));
+  assert.ok(badge.hidden);
+  const transfer = { roundId: 1, phase: "downloading", detail: { kind: "download", stream: "usage", received: 500, pages: 2 } };
+  f.send({ sequence: 1, state: "running", progress: transfer });
+  assert.equal(badge.hidden, false);
+  assert.match(button.textContent, /下载用量记录/);
+  assert.match(button.textContent, /已保存 500 条 · 2 页/);
+  assert.equal(progress.querySelector('[role="progressbar"]').getAttribute("aria-valuenow"), "3");
+  f.send({ sequence: 2, state: "paused", error: "sync_forbidden", progress: { ...transfer, phase: "failed", failedDuring: "downloading" } });
+  assert.match(button.textContent, /同步暂停/);
+  assert.match(button.textContent, /账户已停用/);
+  assert.match(button.textContent, /已保存 500 条/);
+  const complete = { ...transfer, phase: "completed", uploadedRecords: 0, downloadedRecords: 142, finishedAt: Date.now() };
+  f.send({ sequence: 3, state: "idle", progress: complete });
+  assert.equal(badge.hidden, false);
+  assert.match(button.textContent, /已同步/);
+  await f.setLanguage("en");
+  assert.equal(button.getAttribute("aria-expanded"), "false");
+  assert.equal(button.querySelector(".usage-sync-quantity").textContent, "0 up · 142 down");
+  assert.equal(progress.querySelector(".sync-progress-counts").textContent, "Uploaded 0 usage records · Downloaded 142");
+  f.send({ sequence: 4, state: "idle", progress: { ...complete, finishedAt: Date.now() - 6000 } });
+  assert.ok(badge.hidden);
+  assert.deepEqual(f.requests, []);
+});
 
 async function hoverFixture() {
   const f = await fixture();

@@ -66,7 +66,7 @@ function bindSyncHover(badge, button, content) {
     flyout.classList.toggle("is-compact", !open);
     button.setAttribute("aria-expanded", String(open));
     if (open) {
-      button.setAttribute("aria-describedby", "usage-sync-readout");
+      button.setAttribute("aria-describedby", button.getAttribute("aria-controls"));
       position();
     } else {
       button.removeAttribute("aria-describedby");
@@ -120,46 +120,68 @@ function bindSyncHover(badge, button, content) {
   window.addEventListener("resize", position);
   document.addEventListener("scroll", position, { capture: true, passive: true });
   window.addEventListener("blur", close);
-  window.addEventListener("panelshown", event => { if (event.detail.id !== "usage-panel") close(); });
   return { close, position };
 }
 
-function initUsageSyncStatus() {
-  const badge = el("#usage-sync-badge"), button = el("#usage-sync-toggle");
+function mountSyncBadge(badge, content, { compact = false, focusFallback, onView }) {
+  const button = badge.querySelector("button");
   const label = button.querySelector(".usage-sync-label");
-  const inline = el("#usage-sync-inline"), inlineAction = inline.querySelector(".usage-sync-action");
-  const quantity = inline.querySelector(".usage-sync-quantity");
-  const content = el("#usage-sync-summary");
   const hover = bindSyncHover(badge, button, content);
   const captions = {
     idle: "syncProgress.toolbarReady", success: "syncProgress.toolbarSynced",
     error: "syncProgress.toolbarFailed", running: "syncProgress.gptSyncing",
   };
-  mountSyncProgress(content, { onView(view, state, stageLabel) {
-    if (view.hidden && badge.contains(document.activeElement)) el("#usage-refresh").focus({ preventScroll: true });
+  mountSyncProgress(content, { compact, onView(view, state, stageLabel) {
+    if (view.hidden && badge.contains(document.activeElement)) focusFallback.focus({ preventScroll: true });
     badge.hidden = view.hidden;
-    inline.hidden = view.hidden || !(view.running || view.tone === "error" || view.remaining > 0);
-    if (!inline.hidden) {
-      const message = view.error || view.title;
-      if (inlineAction.textContent !== message) inlineAction.textContent = message;
-      if (quantity.textContent !== view.counts) quantity.textContent = view.counts;
-      quantity.hidden = !view.counts;
-      inline.title = [message, view.counts].filter(Boolean).join("\n");
-    }
+    onView(view);
     if (view.hidden) {
       hover.close();
       return;
     }
     const key = state === "paused" ? "syncProgress.toolbarPaused"
       : state === "unavailable" ? "syncProgress.toolbarUnavailable" : captions[view.tone];
-    const caption = view.running && stageLabel ? stageLabel : translate(key);
+    const action = compact ? view.title : stageLabel;
+    const caption = view.running && action ? action : translate(key);
+    const text = compact && view.error ? caption + " · " + view.error : caption;
     badge.dataset.state = view.tone;
-    badge.classList.toggle("show-rail", view.running || view.remaining > 0);
-    if (label.textContent !== caption) label.textContent = caption;
+    const showRail = compact ? !!stageLabel : view.running || view.remaining > 0;
+    badge.classList.toggle("show-rail", showRail);
+    if (label.textContent !== text) label.textContent = text;
     button.setAttribute("aria-label", translate("syncProgress.openDetails", caption));
     hover.position();
   } });
-  content.querySelector(".sync-progress-readout").id = "usage-sync-readout";
+  content.querySelector(".sync-progress-readout").id = button.getAttribute("aria-controls");
+  return hover.close;
+}
+
+function initUsageSyncStatus() {
+  const inline = el("#usage-sync-inline"), inlineAction = inline.querySelector(".usage-sync-action");
+  const quantity = inline.querySelector(".usage-sync-quantity");
+  const close = mountSyncBadge(el("#usage-sync-badge"), el("#usage-sync-summary"), {
+    focusFallback: el("#usage-refresh"),
+    onView(view) {
+      inline.hidden = view.hidden || !(view.running || view.tone === "error" || view.remaining > 0);
+      if (inline.hidden) return;
+      const message = view.error || view.title;
+      if (inlineAction.textContent !== message) inlineAction.textContent = message;
+      if (quantity.textContent !== view.counts) quantity.textContent = view.counts;
+      quantity.hidden = !view.counts;
+      inline.title = [message, view.counts].filter(Boolean).join("\n");
+    },
+  });
+  window.addEventListener("panelshown", event => { if (event.detail.id !== "usage-panel") close(); });
+}
+
+export function initTraySyncStatus() {
+  const badge = el("#tray-sync-badge"), quantity = badge.querySelector(".usage-sync-quantity");
+  mountSyncBadge(badge, el("#tray-sync-progress"), {
+    compact: true, focusFallback: el("#tray-open"),
+    onView({ badgeCounts }) {
+      if (quantity.textContent !== badgeCounts) quantity.textContent = badgeCounts;
+      quantity.hidden = !badgeCounts;
+    },
+  });
 }
 
 export function initSyncSettings() {

@@ -143,6 +143,7 @@ export function syncProgressView(status, { compact = false, showDisabled = false
   const disabled = status.state === "disabled";
   let title = disabled ? translate("syncProgress.disabledCollectingLocallyOnly") : translate("syncProgress.gptSyncReady");
   let counts = "";
+  let badgeCounts = "";
   let elapsedSince = null;
   if (unavailable) {
     title = translate("syncProgress.gptSyncStatusTemporarilyUnavailable");
@@ -155,7 +156,11 @@ export function syncProgressView(status, { compact = false, showDisabled = false
     const titleKey = completed ? phases.completed
       : status.state === "paused" ? "syncProgress.gptSyncPaused" : "syncProgress.gptSyncFailedWaitingToRetry";
     title = translate(titleKey);
-    if (p) counts = translate("syncProgress.uploadedDownloaded", number(p.uploadedRecords), number(p.downloadedRecords));
+    if (p) {
+      const uploaded = number(p.uploadedRecords), downloaded = number(p.downloadedRecords);
+      counts = translate("syncProgress.uploadedDownloaded", uploaded, downloaded);
+      if (compact && completed) badgeCounts = translate("syncProgress.uploadedDownloadedCompact", uploaded, downloaded);
+    }
     if (failed && p?.detail?.kind === "download") {
       const d = p.detail;
       counts = compact ? translate("syncProgress.recordsPages", number(d.received), number(d.pages))
@@ -170,7 +175,7 @@ export function syncProgressView(status, { compact = false, showDisabled = false
   }
   return {
     hidden: disabled ? !showDisabled : compact && !running && !failed && !unavailable && !remaining,
-    title, counts, running, remaining, elapsedSince,
+    title, counts, badgeCounts: badgeCounts || counts, running, remaining, elapsedSince,
     waitingForNetwork: running && steps[2].phases.includes(p?.phase),
     tone: failed || unavailable ? "error" : completed ? "success" : running ? "running" : "idle",
     details: unavailable ? "" : disabled ? translate("syncProgress.configureTheServerAndSyncKeyTo")
@@ -184,7 +189,6 @@ export function mountSyncProgress(node, options = {}) {
   if (!node) return () => {};
   if (mounted.has(node)) return mounted.get(node);
   node.classList.add("sync-progress");
-  node.classList.toggle("sync-progress-compact", !!options.compact);
   node.innerHTML = `<div class="sync-progress-rail" role="progressbar" aria-valuemin="1" aria-valuemax="${steps.length}" hidden>
       <div class="sync-progress-track" aria-hidden="true"><span class="sync-progress-fill"></span></div>
       <div class="sync-progress-steps" aria-hidden="true">${steps.map(() =>

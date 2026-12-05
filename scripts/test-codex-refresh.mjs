@@ -94,7 +94,7 @@ async function fixture(name, { sync, ipc, accounts = [], globalMinutes = 0, sync
       export function choose(key) { panelVisible = true; renderedFor = ""; selectedKeys.clear(); if (key !== "all") selectedKeys.add(key); syncSelection(); }
       export function shiftDay(offset) { anchor = new Date(dayStartMs(offset)); }
       export function state() { return { loading, manual: !!manualRefresh, local: overviewResults.get("local") }; }`,
-    tray_panel: `render = applyTab = applyDayHead = syncHeaderRefresh = syncOverviewLoading = overviewTip = hooks.noop;
+    tray_panel: `render = applyTab = applyDayHead = updateRefreshButton = syncOverviewLoading = overviewTip = hooks.noop;
       renderOverview = (data, at, scope) => hooks.renders.push({ ...data, scope });
       export { refreshAll, loadOverview, shiftDay, setTab };
       export function choose(tab) { trayTab = tab; }
@@ -314,6 +314,30 @@ test("merged statistics render local data before sync and merge both data notice
   assert.equal(f.api.state().loading, false);
   assert.equal(f.calls.filter(c => c.cmd === "codex_usage_sync_now").length, 1);
   assert.equal(f.calls.filter(c => c.cmd === "claude_scan_sessions").length, 1);
+});
+
+test("tray model rows merge sources and retain both token and cost leaders without double counting", async () => {
+  const costs = [10, 9, 8, 7, 6, 1, 50, 2];
+  const models = costs.map((usd, i) => ({ model: "m" + i, totalTokens: 100 - 10 * i, equivalentUsd: usd }));
+  function sample(rows) {
+    const result = scan(rows.reduce((n, row) => n + row.totalTokens, 0));
+    result.aggregate.models = rows;
+    result.aggregate.totalEquivalentUsd = rows.reduce((n, row) => n + row.equivalentUsd, 0);
+    return result;
+  }
+  const f = await fixture("tray_panel", { ipc: cmd => {
+    if (cmd === "codex_scan_sessions" || cmd === "codex_usage_query") return sample(models);
+    if (cmd === "claude_scan_sessions") return sample([{ model: "m0", totalTokens: 25, equivalentUsd: 2 }]);
+  } });
+  f.api.choose("overview");
+  await f.api.loadOverview();
+  const report = f.hooks.renders.at(-1);
+  assert.deepEqual(Array.from(report.models, row => [row.name, row.tokens, row.usd]), [
+    ["m0", 125, 12], ["m1", 90, 9], ["m2", 80, 8], ["m3", 70, 7], ["m4", 60, 6],
+    ["m6", 40, 50], ["其他", 80, 3],
+  ]);
+  assert.equal(report.models.reduce((n, row) => n + row.tokens, 0), report.totalTokens);
+  assert.equal(report.models.reduce((n, row) => n + row.usd, 0), report.totalUsd);
 });
 
 test("the Tray accounts tab and overview manually sync without accounts and finish loading", async () => {
