@@ -89,8 +89,9 @@ fn opencode_failure_backup_write_rolls_back_all_workspaces_and_can_retry() {
     completed(&mut db, "wrk_a", 800, 950).unwrap();
     let before = export_db(&db).unwrap();
     let row = parse_event(&event("new", 1000), "wrk_a").unwrap().unwrap();
+    let timed_old = parse_event(&timed_request("old", 900), "wrk_a").unwrap().unwrap();
     let backup = json!({"version":1,"workspaces":[
-        {"workspaceId":"wrk_a","events":[row],"coverage":[[500,2000]],"syncedAt":2000},
+        {"workspaceId":"wrk_a","events":[timed_old,row],"coverage":[[500,2000]],"syncedAt":2000},
         {"workspaceId":"wrk_b","events":[row],"coverage":[[500,2000]],"syncedAt":2000}
     ]});
     db.execute_batch("CREATE TRIGGER deny_restore BEFORE INSERT ON coverage WHEN NEW.workspace='wrk_b'
@@ -100,7 +101,9 @@ fn opencode_failure_backup_write_rolls_back_all_workspaces_and_can_retry() {
     db.execute_batch("DROP TRIGGER deny_restore;").unwrap();
     assert_eq!(restore_archives(&mut db, parse_archives(&backup).unwrap()).unwrap(), 2);
     assert_eq!(restore_archives(&mut db, parse_archives(&backup).unwrap()).unwrap(), 0);
-    assert_eq!(query_db(&db, "wrk_a", None, None).unwrap()["agg"]["totalTokens"], 200.0);
+    let stats = query_db(&db, "wrk_a", None, None).unwrap();
+    assert_eq!(stats["agg"]["totalTokens"], 200.0);
+    assert_eq!(stats["agg"]["modelPerformance"]["fixture-model"]["modelResponses"], 1);
     assert_eq!(query_db(&db, "wrk_b", None, None).unwrap()["agg"]["totalTokens"], 100.0);
 }
 fn event(id: &str, time: i64) -> Value {
@@ -253,11 +256,164 @@ async fn cursor_expiry_restarts_once_and_cursor_cycles_never_mark_complete() {
 #[test]
 fn initial_incremental_resync_and_offline_retention_use_correct_overlap() {
     let until = 100 * DAY;
-    assert_eq!(sync_start(0, until, false), 70 * DAY);
-    assert_eq!(sync_start(99 * DAY, until, false), 97 * DAY);
-    assert_eq!(sync_start(99 * DAY, until, true), 70 * DAY);
-    assert_eq!(sync_start(50 * DAY, until, false), 70 * DAY);
+    let mut db = open_path(Path::new(":memory:")).unwrap();
+    assert_eq!(sync_start(&db, "wrk_a", until, false).unwrap(), 70 * DAY);
+    completed(&mut db, "wrk_a", 90 * DAY, 99 * DAY).unwrap();
+    assert_eq!(sync_start(&db, "wrk_a", until, false).unwrap(), 97 * DAY);
+    assert_eq!(sync_start(&db, "wrk_a", until, true).unwrap(), 70 * DAY);
+    completed(&mut db, "wrk_b", 40 * DAY, 50 * DAY).unwrap();
+    assert_eq!(sync_start(&db, "wrk_b", until, false).unwrap(), 70 * DAY);
 }
+
+fn timed_request(id: &str, started: i64) -> Value {
+    let mut row = event(id, started);
+    row["outcome"] = json!("succeeded");
+    row["stream"] = json!(true);
+    row["firstTokenAt"] = json!(started + 4000);
+    row["lastTokenAt"] = json!(started + 9000);
+    row["finishedAt"] = json!(started + 10_000);
+    row["timeToFirstTokenMs"] = json!(4000);
+    row["durationMs"] = json!(10_000);
+    row["outputTokens"] = json!(600);
+    row
+}
+
+#[test]
+fn streaming_speed_excludes_wait_once_and_latency_has_its_own_samples() {
+    let mut db = open_path(Path::new(":memory:")).unwrap();
+    let measured = timed_request("measured", 1000);
+    let mut estimate = timed_request("estimate", 2000);
+    estimate["stream"] = json!(1);
+    estimate["lastTokenAt"] = Value::Null;
+    estimate["durationMs"] = json!(80_000); // Valid request start/end take precedence.
+    let mut zero = timed_request("zero", 3000);
+    zero["lastTokenAt"] = zero["firstTokenAt"].clone();
+    let mut failed = timed_request("failed", 4000);
+    failed["outcome"] = json!("failed");
+    let mut non_stream = timed_request("nonstream", 5000);
+    non_stream["stream"] = json!(false);
+    let mut duration_only = timed_request("duration", 6000);
+    for key in ["firstTokenAt", "lastTokenAt", "finishedAt"] {
+        duration_only.as_object_mut().unwrap().remove(key);
+    }
+    let mut no_output = duration_only.clone();
+    no_output["id"] = json!("no_output");
+    no_output["durationMs"] = json!(3000);
+    let rows: Vec<_> = [measured, estimate, zero, failed, non_stream, duration_only, no_output]
+        .iter().map(|r| parse_event(r, "wrk_a").unwrap().unwrap()).collect();
+    save_page(&mut db, "wrk_a", &rows).unwrap();
+    let stats = |start, end| query_db(&db, "wrk_a", start, end).unwrap()
+        ["agg"]["modelPerformance"]["fixture-model"].clone();
+    let exact = stats(Some(1000), Some(1000));
+    assert_eq!(exact["modelOutputTokens"], 600);
+    assert_eq!(exact["modelOutputMs"], 5000);
+    assert_eq!(exact["estimatedResponses"], 0);
+    let fallback = stats(Some(2000), Some(2000));
+    assert_eq!(fallback["modelOutputMs"], 6000);
+    assert_eq!(fallback["estimatedResponses"], 1);
+    let all = stats(None, None);
+    assert_eq!(all["modelResponses"], 3);
+    assert_eq!(all["estimatedResponses"], 2);
+    assert_eq!(all["modelOutputTokens"], 1800);
+    assert_eq!(all["modelOutputMs"], 17_000);
+    assert_eq!(all["firstTokenCounts"], json!({"4000":5}));
+    assert!(stats(Some(4000), Some(5000)).is_null());
+}
+
+#[tokio::test]
+async fn legacy_archive_retries_full_timing_backfill_then_resumes_incremental_sync() {
+    let until = 100 * DAY;
+    let last = until - DAY;
+    let start = until - 30 * DAY;
+    let mut db = open_path(Path::new(":memory:")).unwrap();
+    let old = parse_event(&event("same", last), "wrk_a").unwrap().unwrap();
+    let expired = parse_event(&event("expired", start - DAY), "wrk_a").unwrap().unwrap();
+    let backup = json!({"version":1,"workspaces":[{"workspaceId":"wrk_a","events":[old,expired],
+        "coverage":[[start-DAY,last]],"syncedAt":last}]});
+    restore_archives(&mut db, parse_archives(&backup).unwrap()).unwrap();
+    assert_eq!(sync_start(&db, "wrk_a", until, false).unwrap(), start);
+    let timed = timed_request("same", last);
+    let result = sync_pages(&mut db, "wrk_a", start, until, |path| {
+        std::future::ready(if path.contains("cursor=more") { Err("interrupted".into()) }
+            else { Ok(json!({"items":[timed],"nextCursor":"more","until":until})) })
+    }).await;
+    assert!(result.is_err());
+    assert_eq!(sync_start(&db, "wrk_a", until, false).unwrap(), start);
+    assert_eq!(watermark(&db, "wrk_a").unwrap(), last);
+    for _ in 0..2 {
+        sync_pages(&mut db, "wrk_a", start, until, |_| {
+            std::future::ready(Ok(json!({"items":[timed],"nextCursor":null,"until":until})))
+        }).await.unwrap();
+    }
+    assert_eq!(sync_start(&db, "wrk_a", until, false).unwrap(), until - 2 * DAY);
+    assert_eq!(sync_start(&db, "wrk_other", until, false).unwrap(), start);
+    assert_eq!(raw_bill(&db, "wrk_a", None, None).unwrap().total, 2);
+    assert_eq!(restore_archives(&mut db, parse_archives(&backup).unwrap()).unwrap(), 0);
+    let stats = query_db(&db, "wrk_a", None, None).unwrap();
+    assert_eq!(stats["agg"]["modelPerformance"]["fixture-model"]["modelResponses"], 1);
+    assert_eq!(stats["agg"]["timingBackfillPending"], false);
+    let mut restored = open_path(Path::new(":memory:")).unwrap();
+    restore_archives(&mut restored, parse_archives(&export_db(&db).unwrap()).unwrap()).unwrap();
+    assert_eq!(query_db(&restored, "wrk_a", None, None).unwrap()["agg"]["modelPerformance"],
+        stats["agg"]["modelPerformance"]);
+    assert_eq!(query_db(&restored, "wrk_a", None, Some(start)).unwrap()["agg"]["modelPerformance"], json!({}));
+}
+
+#[test]
+fn restore_fills_missing_timing_on_an_expired_request() {
+    let started = Utc::now().timestamp_millis() - 31 * DAY;
+    let mut request = timed_request("same", started);
+    request["lastTokenAt"] = Value::Null; // Backup output time is estimated.
+    let backed_up = parse_event(&request, "wrk_a").unwrap().unwrap();
+    let backup = json!({"version":1,"workspaces":[{"workspaceId":"wrk_a","events":[backed_up],"coverage":[]}]});
+
+    for (local_timing, first_ms, output_ms, estimated) in [
+        (Value::Null, "4000", 6000, 1),
+        (json!({"firstTokenMs":0,"estimated":false}), "0", 6000, 1),
+        (json!({"outputMs":5000,"estimated":false}), "4000", 5000, 0),
+        (json!({"firstTokenMs":17,"outputMs":5000,"estimated":false}), "17", 5000, 0),
+    ] {
+        let mut db = open_path(Path::new(":memory:")).unwrap();
+        let mut local = backed_up.clone();
+        local.timing = serde_json::from_value(local_timing).unwrap();
+        local.output = 300;
+        local.reported_cost_usd = Some(0.5);
+        save_page(&mut db, "wrk_a", &[local]).unwrap();
+        for _ in 0..2 {
+            assert_eq!(restore_archives(&mut db, parse_archives(&backup).unwrap()).unwrap(), 0);
+        }
+        let bill = raw_bill(&db, "wrk_a", None, None).unwrap();
+        assert_eq!(bill.total, 1);
+        assert_eq!(bill.events[0].reported_cost_usd, Some(0.5));
+        let stats = query_db(&db, "wrk_a", Some(started), Some(started)).unwrap();
+        assert_eq!(stats["agg"]["modelPerformance"]["fixture-model"], json!({
+            "firstTokenCounts": {(first_ms): 1}, "modelOutputTokens": 300, "modelOutputMs": output_ms,
+            "modelResponses": 1, "estimatedResponses": estimated
+        }));
+    }
+}
+
+#[test]
+fn restore_combines_duplicate_backup_rows_before_requesting_a_backfill() {
+    let now = Utc::now().timestamp_millis();
+    let started = now - DAY;
+    let legacy = parse_event(&event("same", started), "wrk_a").unwrap().unwrap();
+    let timed = parse_event(&timed_request("same", started), "wrk_a").unwrap().unwrap();
+    let backup = json!({"version":1,"workspaces":[{"workspaceId":"wrk_a","events":[legacy,timed,legacy],"coverage":[]}]});
+    let mut db = open_path(Path::new(":memory:")).unwrap();
+    completed(&mut db, "wrk_a", started, now).unwrap();
+    save_page(&mut db, "wrk_b", &[legacy]).unwrap();
+    assert_eq!(restore_archives(&mut db, parse_archives(&backup).unwrap()).unwrap(), 1);
+    assert_eq!(restore_archives(&mut db, parse_archives(&backup).unwrap()).unwrap(), 0);
+    let stats = query_db(&db, "wrk_a", None, None).unwrap();
+    assert_eq!(stats["agg"]["timingBackfillPending"], false);
+    let timings = &stats["agg"]["modelPerformance"]["fixture-model"];
+    assert_eq!(timings["modelResponses"], 1);
+    assert_eq!(timings["modelOutputTokens"], 20);
+    assert_eq!(timings["firstTokenCounts"], json!({"4000":1}));
+    assert_eq!(query_db(&db, "wrk_b", None, None).unwrap()["agg"]["modelPerformance"], json!({}));
+}
+
 #[test]
 fn backup_validation_rejects_private_fields_and_invalid_ranges_before_any_write() {
     let row = parse_event(&event("a", 1000), "wrk_a").unwrap().unwrap();

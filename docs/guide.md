@@ -99,6 +99,10 @@ The charts break down tokens and costs by model, source, and token type.
   arguments, from the first to last output of each response. The second divides final reply text
   tokens by their output time. Both exclude tool execution and waits between requests. Hover over
   either line for its sample count. A dash indicates missing timing for that line.
+- **OpenCode workspaces** show P50 first-token latency and average output speed for successful
+  streaming requests. Speed uses the time between the first and last tokens. If either timestamp
+  is missing, it uses total request time minus first-token latency. An ≈ marks a rate that
+  includes estimates. Hover to see how many requests contributed and how many were estimated.
 - ChatGPT usage distinguishes Standard, Fast and Ultrafast for each model. The first scan
   backfills the tier from local Codex logs. A request’s sampling log supersedes its thread default
   when it arrives. Unresolved usage is priced at the standard rate. Devices and sync servers that
@@ -136,8 +140,9 @@ On Windows and macOS, click the tray icon to check quotas, switch accounts, or s
 Use the header to switch between **Overview** and **Accounts** or choose a day. The overview shows
 total tokens and equivalent cost, followed by hourly usage and breakdowns by model and source.
 The model table lists the five leading models by each metric and groups the rest under **Other**.
-The **Speed** column shows the day's estimated model output speed and reply text speed from Codex
-across all devices. Hover for sample counts. Models with only timing samples also appear.
+The **Speed** column shows the day's OpenCode workspace output speed, plus estimated model output
+and reply text speeds from Codex across all devices. Hover for sample counts. Models with only
+timing samples also appear.
 Use the footer to refresh or open the main window. During a sync, the action and counts take the
 place of the update time. Hover for details. Double-click the tray icon to open the main window.
 Closing the main window leaves scheduled refresh running.

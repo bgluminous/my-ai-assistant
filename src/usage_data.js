@@ -245,8 +245,8 @@ function withTimeout(promise, label) {
  * 后端同步失败但本地事件库有数据时返回旧数据 + syncError：这里照常写入缓存（数据本身可用），
  * 再以带 usageCache 的错误抛出，调用方按「更新失败（仍显示上次数据）」处理。
  */
-export function fetchCursorAggregate(account, rangeKey, { start, end, force, full } = {}) {
-  if (account.kind === "opencode") return fetchOpenCodeAggregate(account, rangeKey, { start, end, force, full });
+export function fetchCursorAggregate(account, rangeKey, { start, end, force, full, archiveOnly } = {}) {
+  if (account.kind === "opencode") return fetchOpenCodeAggregate(account, rangeKey, { start, end, force, full, archiveOnly });
   if (!cursorUsageFilters.has(account.id)) cursorUsageFilters.set(account.id, !!account.ignoreApiModels);
   const ignoreApiModels = cursorUsageFilters.get(account.id);
   const revision = accountCacheRevisions.get(account.id) || 0;
@@ -287,16 +287,18 @@ export function fetchCursorAggregate(account, rangeKey, { start, end, force, ful
 }
 
 /** OpenCode 以工作区归档，前端继续使用账户 ID 缓存；账户层保证同工作区只有一行。 */
-export function fetchOpenCodeAggregate(account, rangeKey, { start, end, force, full } = {}) {
+export function fetchOpenCodeAggregate(account, rangeKey, { start, end, force, full, archiveOnly } = {}) {
   const key = account.id + ":" + rangeKey;
   const cached = getCachedAgg(account.id, rangeKey);
-  if (!force && !full && cached && isUsageCacheFresh(cached.at)) return Promise.resolve(cached);
-  const inflightKey = "opencode:" + key + ":" + (full ? "full" : force ? "sync" : "auto");
+  if (!force && !full && cached?.agg.modelPerformance && (archiveOnly || !cached.agg.timingBackfillPending)
+      && isUsageCacheFresh(cached.at)) return Promise.resolve(cached);
+  const mode = archiveOnly ? "read" : full ? "full" : force ? "sync" : "auto";
+  const inflightKey = "opencode:" + key + ":" + mode;
   if (inflight.has(inflightKey)) return inflight.get(inflightKey);
   const revision = accountCacheRevisions.get(account.id) || 0;
   const promise = withTimeout(invoke("opencode_usage_fetch", {
     accountId: account.id, start: start ?? null, end: end ?? null,
-    mode: full ? "full" : force ? "sync" : "auto", maxAgeMs: ttlMs,
+    mode, maxAgeMs: ttlMs,
   }), "opencode_usage_fetch").then(result => {
     const entry = { agg: result.agg, at: Number(result.syncedAt) || 0, ignoreApiModels: false };
     if (revision === (accountCacheRevisions.get(account.id) || 0)) {
@@ -680,7 +682,7 @@ export function modelsOnDay(agg, ymd, rangeKey) {
   return [];
 }
 
-/** 两种 Codex 输出速度各自按总输出时长加权，计数用于区分缺样本及显示提示。 */
+/** 各项速度都由同一批有效样本的总 Token 和总输出时长计算。 */
 export function modelOutputSpeeds(stats) {
   const { modelOutputTokens, modelOutputMs, modelResponses, contentTokens, outputMs, messages } = stats || {};
   const measure = (tokens, ms, samples = 0) => ({
@@ -691,6 +693,46 @@ export function modelOutputSpeeds(stats) {
     model: measure(modelOutputTokens, modelOutputMs, modelResponses),
     reply: measure(contentTokens, outputMs, messages),
   };
+}
+
+/** 每个工作区提供毫秒频数。合并后取中间两项，得到选定工作区所有请求的 P50。 */
+export function mergeOpenCodePerformance(workspaces) {
+  const models = new Map();
+  for (const workspace of workspaces) {
+    for (const [model, sample] of Object.entries(workspace || {})) {
+      let row = models.get(model);
+      if (!row) {
+        row = { modelOutputTokens: 0, modelOutputMs: 0, modelResponses: 0, estimatedResponses: 0,
+          turns: 0, firstTokenMs: 0, firstTokenMedianMs: null, counts: new Map() };
+        models.set(model, row);
+      }
+      row.modelOutputTokens += sample.modelOutputTokens;
+      row.modelOutputMs += sample.modelOutputMs;
+      row.modelResponses += sample.modelResponses;
+      row.estimatedResponses += sample.estimatedResponses;
+      for (const [key, count] of Object.entries(sample.firstTokenCounts)) {
+        const ms = Number(key);
+        row.counts.set(ms, (row.counts.get(ms) || 0) + count);
+        row.turns += count;
+        row.firstTokenMs += ms * count;
+      }
+    }
+  }
+  for (const row of models.values()) {
+    const lower = Math.floor((row.turns - 1) / 2);
+    const upper = Math.floor(row.turns / 2);
+    let seen = 0, lowerMs;
+    for (const ms of [...row.counts.keys()].sort((a, b) => a - b)) {
+      seen += row.counts.get(ms);
+      if (seen > lower && lowerMs === undefined) lowerMs = ms;
+      if (seen > upper) {
+        row.firstTokenMedianMs = (lowerMs + ms) / 2;
+        break;
+      }
+    }
+    delete row.counts;
+  }
+  return models;
 }
 
 // 恢复归档后既有账户 ID 不变，也必须丢弃旧聚合；正常分页同步由其调用者写入新缓存。

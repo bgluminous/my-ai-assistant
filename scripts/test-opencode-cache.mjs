@@ -34,7 +34,27 @@ async function fixture(invoke) {
 }
 const account = { id: "open", kind: "opencode", token: "wrk_fixture" };
 const result = (tokens, syncedAt = Date.now(), syncError = null) => ({
-  agg: { source: "opencode", totalTokens: tokens, models: [], totalActualUsd: 0, totalReportedCostUsd: 5 }, syncedAt, syncError,
+  agg: { source: "opencode", modelPerformance: {}, totalTokens: tokens, models: [], totalActualUsd: 0, totalReportedCostUsd: 5 }, syncedAt, syncError,
+});
+test("fresh legacy caches and interrupted timing backfills retry until their workspace is complete", async () => {
+  let calls = 0;
+  const f = await fixture(async () => {
+    const value = result(10);
+    if (++calls === 1) delete value.agg.modelPerformance;
+    if (calls === 2) value.agg.timingBackfillPending = true;
+    return value;
+  });
+  for (let i = 0; i < 4; i++) await f.api.fetchOpenCodeAggregate(account, "all");
+  assert.equal(calls, 3);
+});
+test("latency-only OpenCode samples count zero waits and average both middle values", async () => {
+  const f = await fixture(async () => result(0));
+  const group = firstTokenCounts => ({ m: { firstTokenCounts, modelOutputTokens: 0,
+    modelOutputMs: 0, modelResponses: 0, estimatedResponses: 0 } });
+  const rows = f.api.mergeOpenCodePerformance([group({ 0: 2 }), group({ 100: 1, 700: 1 })]);
+  assert.equal(rows.get("m").turns, 4);
+  assert.equal(rows.get("m").firstTokenMedianMs, 50);
+  assert.equal(f.api.modelOutputSpeeds(rows.get("m")).model.rate, null);
 });
 test("OpenCode cache is reused by account and date; other workspaces remain isolated", async () => {
   const calls = [];

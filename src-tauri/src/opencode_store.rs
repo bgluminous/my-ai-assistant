@@ -13,6 +13,10 @@ use std::{
 };
 use tauri::{AppHandle, Emitter};
 
+#[path = "opencode_timing.rs"]
+mod timing;
+use timing::{ModelPerformance, RequestTiming};
+
 const DAY: i64 = 86_400_000;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -32,6 +36,8 @@ pub struct Event {
     #[serde(default)]
     pub cache_write_1h: u64,
     pub reported_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timing: Option<RequestTiming>,
 }
 
 fn number(v: &Value, key: &str) -> Result<u64, String> {
@@ -91,6 +97,7 @@ pub fn parse_event(v: &Value, workspace: &str) -> Result<Option<Event>, String> 
     if request_id.as_ref().is_some_and(|s| s.len() > 512) {
         return Err("opencode_invalid_usage".into());
     }
+    let output = number(v, "outputTokens")?;
     Ok(Some(Event {
         id: id.into(),
         request_id,
@@ -98,13 +105,14 @@ pub fn parse_event(v: &Value, workspace: &str) -> Result<Option<Event>, String> 
         model: model.into(),
         product: opencode::text(v, "product").into(),
         input: number(v, "inputTokens")?,
-        output: number(v, "outputTokens")?,
+        output,
         reasoning: number(v, "reasoningTokens")?,
         cache_read: number(v, "cacheReadTokens")?,
         // request-logs 的 cacheWriteTokens 为总缓存写入，1h 是其中的细分，不能再次相加。
         cache_write: number(v, "cacheWriteTokens")?,
         cache_write_1h: number(v, "cacheWrite1hTokens")?,
         reported_cost_usd: cost,
+        timing: RequestTiming::from_request(v, time as u64, output),
     }))
 }
 
@@ -116,6 +124,7 @@ fn open_path(path: &Path) -> Result<Connection, String> {
         CREATE TABLE IF NOT EXISTS events(workspace TEXT NOT NULL,id TEXT NOT NULL,time INTEGER NOT NULL,data TEXT NOT NULL,PRIMARY KEY(workspace,id));
         CREATE INDEX IF NOT EXISTS opencode_event_time ON events(workspace,time);
         CREATE TABLE IF NOT EXISTS sync(workspace TEXT PRIMARY KEY,until_ms INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS timing_backfill(workspace TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS checks(workspace TEXT PRIMARY KEY,data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS coverage(workspace TEXT NOT NULL,start_ms INTEGER NOT NULL,end_ms INTEGER NOT NULL,PRIMARY KEY(workspace,start_ms));")
         .map_err(|_| "opencode_archive_open_failed")?;
@@ -144,6 +153,11 @@ fn save_page(db: &mut Connection, workspace: &str, rows: &[Event]) -> Result<(),
     tx.commit().map_err(|_| "opencode_archive_write_failed".into())
 }
 
+fn needs_timing_backfill(db: &Connection, workspace: &str) -> Result<bool, String> {
+    db.query_row("SELECT NOT EXISTS(SELECT 1 FROM timing_backfill WHERE workspace=?1)",
+        [workspace], |r| r.get(0)).map_err(|_| "opencode_archive_read_failed".into())
+}
+
 fn save_events(db: &Connection, workspace: &str, rows: &[Event]) -> Result<(), String> {
     for row in rows {
         db.execute("INSERT INTO events VALUES(?1,?2,?3,?4) ON CONFLICT(workspace,id) DO UPDATE SET time=excluded.time,data=excluded.data",
@@ -166,6 +180,8 @@ fn coverage(db: &Connection, workspace: &str) -> Result<Vec<(i64, i64)>, String>
 fn completed(db: &mut Connection, workspace: &str, start: i64, end: i64) -> Result<(), String> {
     let tx = db.transaction().map_err(|_| "opencode_archive_write_failed")?;
     complete_range(&tx, workspace, start, end)?;
+    tx.execute("INSERT OR IGNORE INTO timing_backfill(workspace) VALUES(?1)", [workspace])
+        .map_err(|_| "opencode_archive_write_failed")?;
     tx.commit().map_err(|_| "opencode_archive_write_failed".into())
 }
 
@@ -207,12 +223,13 @@ pub fn workspace_lock(workspace: &str) -> Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
-fn sync_start(last: i64, until: i64, full: bool) -> i64 {
-    if full || last == 0 {
-        until - 30 * DAY
-    } else {
-        (last - 2 * DAY).max(until - 30 * DAY)
+fn sync_start(db: &Connection, workspace: &str, until: i64, full: bool) -> Result<i64, String> {
+    let oldest = until - 30 * DAY;
+    if full || needs_timing_backfill(db, workspace)? {
+        return Ok(oldest);
     }
+    let last = watermark(db, workspace)?;
+    Ok(if last == 0 { oldest } else { (last - 2 * DAY).max(oldest) })
 }
 
 async fn sync(app: &AppHandle, id: &str, workspace: &str, full: bool) -> Result<(), String> {
@@ -226,7 +243,7 @@ async fn sync(app: &AppHandle, id: &str, workspace: &str, full: bool) -> Result<
     }
     let until = Utc::now().timestamp_millis();
     let mut db = open()?;
-    let since = sync_start(watermark(&db, workspace)?, until, full);
+    let since = sync_start(&db, workspace, until, full)?;
     sync_pages(&mut db, workspace, since, until, |path| async move {
         opencode::account_get(app, id, &path).await
     })
@@ -403,16 +420,19 @@ pub fn query_db(
     let table = pricing::load();
     let mut rows = Vec::new();
     let mut costs: HashMap<String, f64> = HashMap::new();
+    let mut performance: HashMap<String, ModelPerformance> = HashMap::new();
     let mut cost = 0.0;
     let mut unknown_cost = 0;
     let mut known_cost = 0;
     visit_events(db, workspace, start, end, |event| {
+        let model = crate::model_match::display_key(&table, &event.model);
+        if let Some(timing) = &event.timing {
+            performance.entry(model.clone()).or_default().add(timing, event.output);
+        }
         if let Some(usd) = event.reported_cost_usd {
             known_cost += 1;
             cost += usd;
-            *costs
-                .entry(crate::model_match::display_key(&table, &event.model))
-                .or_default() += usd;
+            *costs.entry(model).or_default() += usd;
         } else {
             unknown_cost += 1;
         }
@@ -444,6 +464,8 @@ pub fn query_db(
         .and_then(|v| serde_json::from_str::<Value>(&v).ok())
         .unwrap_or(Value::Null);
     agg["source"] = json!("opencode");
+    agg["modelPerformance"] = json!(performance);
+    agg["timingBackfillPending"] = json!(needs_timing_backfill(db, workspace)?);
     agg["totalReportedCostUsd"] = if known_cost == 0 && unknown_cost > 0 {
         Value::Null
     } else {
@@ -535,13 +557,13 @@ pub async fn opencode_usage_fetch(
     }
     let lock = workspace_lock(&account.token);
     let _guard = lock.lock().await;
-    let last = watermark(&open()?, &account.token)?;
     let mode = mode.as_deref().unwrap_or("auto");
-    let refresh = mode == "full"
-        || mode == "sync"
-        || (mode != "read"
-            && Utc::now().timestamp_millis() - last
-                > max_age_ms.unwrap_or(300_000).clamp(0, 86_400_000));
+    let refresh = {
+        let db = open()?;
+        mode != "read" && (mode == "full" || mode == "sync" || needs_timing_backfill(&db, &account.token)?
+            || Utc::now().timestamp_millis() - watermark(&db, &account.token)?
+                > max_age_ms.unwrap_or(300_000).clamp(0, 86_400_000))
+    };
     let error = if refresh {
         sync(&app, &account_id, &account.token, mode == "full")
             .await
@@ -674,7 +696,7 @@ fn remove_after_save_db<T>(db: &mut Connection, workspace: &str, save: impl FnOn
     let tx = db
         .transaction()
         .map_err(|_| "opencode_archive_write_failed")?;
-    for table in ["events", "sync", "coverage", "checks"] {
+    for table in ["events", "sync", "timing_backfill", "coverage", "checks"] {
         tx.execute(
             &format!("DELETE FROM {table} WHERE workspace=?1"),
             [workspace],
@@ -752,6 +774,7 @@ fn parse_archives(value: &Value) -> Result<Vec<Archive>, String> {
                     "standard" | "go" | "go-plus" | "go-teams"
                 )
                 || e.request_id.as_ref().is_some_and(|id| id.len() > 512)
+                || e.timing.as_ref().is_some_and(|timing| !timing.valid())
                 || [
                     e.input,
                     e.output,
@@ -813,28 +836,42 @@ fn restore_workspace(
     events: Vec<Event>,
     ranges: Vec<(i64, i64)>,
 ) -> Result<usize, String> {
-    let mut existing: HashSet<String> = {
-        let mut statement = db
-            .prepare("SELECT id FROM events WHERE workspace=?1")
+    let mut lookup = db
+        .prepare("SELECT data FROM events WHERE workspace=?1 AND id=?2")
+        .map_err(|_| "opencode_archive_read_failed")?;
+    let retained_since = Utc::now().timestamp_millis() - 30 * DAY;
+    let mut recent_without_timing = HashSet::new();
+    let mut inserted = 0;
+    for incoming in events {
+        let local_data: Option<String> = lookup
+            .query_row(params![workspace, incoming.id], |row| row.get(0))
+            .optional()
             .map_err(|_| "opencode_archive_read_failed")?;
-        let values = statement
-            .query_map([workspace], |r| r.get::<_, String>(0))
-            .map_err(|_| "opencode_archive_read_failed")?;
-        values
-            .collect::<Result<_, _>>()
-            .map_err(|_| "opencode_archive_read_failed")?
-    };
-    // 本机已有记录优先；备份内重复 ID 只计一次。
-    let events: Vec<_> = events
-        .into_iter()
-        .filter(|e| existing.insert(e.id.clone()))
-        .collect();
-    let count = events.len();
-    save_events(db, workspace, &events)?;
+        let event = if let Some(data) = local_data {
+            let Some(timing) = incoming.timing else { continue };
+            let mut local: Event = serde_json::from_str(&data).map_err(|_| "opencode_archive_corrupt")?;
+            if !timing.restore_into(&mut local.timing) {
+                continue;
+            }
+            recent_without_timing.remove(&incoming.id);
+            local
+        } else {
+            inserted += 1;
+            if incoming.timing.is_none() && incoming.time >= retained_since {
+                recent_without_timing.insert(incoming.id.clone());
+            }
+            incoming
+        };
+        save_events(db, workspace, &[event])?;
+    }
+    if !recent_without_timing.is_empty() {
+        db.execute("DELETE FROM timing_backfill WHERE workspace=?1", [workspace])
+            .map_err(|_| "opencode_archive_write_failed")?;
+    }
     for (a, b) in ranges {
         complete_range(db, workspace, a, b)?;
     }
-    Ok(count)
+    Ok(inserted)
 }
 
 #[cfg(test)]

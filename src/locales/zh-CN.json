@@ -1264,6 +1264,8 @@
     "usage.modelOutputSamples": "含推理、正文和工具调用参数。按每次响应首个输出开始至末个输出完成的时长加权估算，排除工具执行和请求间等待。有效响应数为 {0}。",
     "usage.firstTokenSummary": "平均延迟 {0} 秒，{1} 个有效回合。已扣除首 Token 前有计时记录的上下文压缩。",
     "usage.noFirstTokenSamples": "有效回合数为 0",
+    "usage.openCodeFirstTokenSummary": "OpenCode 工作区 · {0} 个有效请求，平均首 Token 延迟 {1} 秒。",
+    "usage.openCodeSpeedSamples": "OpenCode 工作区 · {0} 个有效请求，其中 {1} 个使用总时长减首 Token 延迟估算输出用时。",
     "usage.outputSpeedSamples": "ChatGPT 最终正文 Token 总数除以输出总时长，共 {0} 条有效回复",
     "usage.modelsEquivalentCostsAtOfficialApiRates": "{0} · {1} · 共 {2} 个模型 · 等价费用按官方 API 价折算；{3}。",
     "usage.mon": "一",

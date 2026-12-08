@@ -41,6 +41,7 @@ import {
   sliceDay,
   modelsOnDay,
   modelOutputSpeeds,
+  mergeOpenCodePerformance,
   forgetUsageCacheFromEvent,
 } from "./usage_data.js";
 
@@ -779,7 +780,7 @@ function fillLegend(list, items) {
 }
 
 /** 合并当天各来源的同名模型。用量或费用排进前五的模型各占一行，其余合并一次。 */
-function trayModelRows(lists, modelPerformance) {
+function trayModelRows(lists, modelPerformance, openCodePerformance) {
   const models = new Map();
   for (const list of lists) {
     for (const item of list || []) {
@@ -791,9 +792,14 @@ function trayModelRows(lists, modelPerformance) {
     }
   }
   const speedOnly = [];
-  for (const [name, stats] of Object.entries(modelPerformance || {})) {
-    const speeds = modelOutputSpeeds(stats);
-    if (speeds.model.rate == null && speeds.reply.rate == null) continue;
+  const measured = new Set([...Object.keys(modelPerformance || {}), ...openCodePerformance.keys()]);
+  for (const name of measured) {
+    const speeds = modelOutputSpeeds(modelPerformance?.[name]);
+    const workspace = openCodePerformance.get(name);
+    if (workspace?.modelResponses) {
+      speeds.openCode = { ...modelOutputSpeeds(workspace).model, estimated: workspace.estimatedResponses };
+    }
+    if (speeds.model.rate == null && speeds.reply.rate == null && !speeds.openCode) continue;
     const row = models.get(name);
     if (row) row.speeds = speeds;
     else speedOnly.push({ name, tokens: null, usd: null, speeds });
@@ -974,31 +980,42 @@ function amountCell(value, total, format, exact = format) {
 function modelSpeedCell(speeds) {
   const cell = document.createElement("td");
   cell.className = "tray-speed-cell";
-  if (!speeds) return cell;
-  const addMetric = ({ rate, samples }, label, hint, prefix = "") => {
+  if (!speeds) {
+    cell.textContent = "—";
+    return cell;
+  }
+  const addMetric = ({ rate }, label, hint, prefix = "") => {
     if (rate == null) return;
     const metric = document.createElement("span");
     metric.className = "tray-speed-metric";
-    metric.title = translate("tray.codexSpeedHint", translate(hint, fmtInt(samples)));
+    metric.title = hint;
     const value = document.createElement("span");
     value.className = "tray-speed-value";
     value.textContent = prefix + rate.toLocaleString(locale(), { minimumFractionDigits: 1, maximumFractionDigits: 1 });
-    metric.append(translate(label), " ", value);
+    metric.append(label, " ", value);
     cell.append(metric);
   };
-  addMetric(speeds.model, "tray.modelOutput", "usage.modelOutputSamples", "≈");
-  addMetric(speeds.reply, "tray.replyText", "usage.outputSpeedSamples");
+  const codexHint = (key, samples) => translate("tray.codexSpeedHint", translate(key, fmtInt(samples)));
+  addMetric(speeds.model, speeds.openCode ? "ChatGPT" : translate("tray.modelOutput"),
+    codexHint("usage.modelOutputSamples", speeds.model.samples), "≈");
+  const replyLabel = speeds.openCode && speeds.model.rate == null ? "ChatGPT · " + translate("tray.replyText") : translate("tray.replyText");
+  addMetric(speeds.reply, replyLabel, codexHint("usage.outputSpeedSamples", speeds.reply.samples));
+  if (speeds.openCode) {
+    const { samples, estimated } = speeds.openCode;
+    addMetric(speeds.openCode, "OpenCode", translate("usage.openCodeSpeedSamples", fmtInt(samples), fmtInt(estimated)),
+      estimated ? "≈" : "");
+  }
   return cell;
 }
 
-function renderBreakdown(section, rows) {
+function renderBreakdown(section, rows, showMissingSpeeds = false) {
   section.hidden = !rows.length;
   const comparable = rows.filter(row => row.tokens > 0 || row.usd > 0).length > 1;
   const tokens = comparable ? rows.reduce((sum, row) => sum + row.tokens, 0) : 0;
   const usd = comparable ? rows.reduce((sum, row) => sum + row.usd, 0) : 0;
   const strip = section.querySelector(".tray-model-strip");
   const speedHeading = section.querySelector(".tray-speed-heading");
-  const showSpeeds = speedHeading && rows.some(row => row.speeds);
+  const showSpeeds = speedHeading && (showMissingSpeeds || rows.some(row => row.speeds));
   if (speedHeading) speedHeading.hidden = !showSpeeds;
   const segments = [];
   const tableRows = rows.map((row, index) => {
@@ -1065,7 +1082,7 @@ function renderOverview(data, statAtMs, scope) {
     destroyHourlyChart();
     el("#tray-hourly").hidden = true;
   }
-  renderBreakdown(el("#tray-models"), data.models);
+  renderBreakdown(el("#tray-models"), data.models, data.hasOpenCodeUsage);
   renderBreakdown(el("#tray-sources"), data.rows);
   setOverviewUpdated(statAtMs);
   syncOverviewLoading();
@@ -1120,6 +1137,7 @@ function buildOverviewData(scope, fetchErrors = new Map()) {
   const peek = dayPeekers(scope);
   const cursorAccounts = accounts.filter((a) => a.kind === "cursor" || a.kind === "opencode");
   const entries = []; // 每个来源的明细行、小时序列和模型用量。
+  const openCodeWorkspaces = [];
   // 数据时间取所有拿到数据的来源（与当天有没有用量无关），但不计本轮拉取失败与已失效的账户：
   // 它们的缓存时间永远不再前进，计入会把「更新于」拖回很久以前，与实际刷新不符
   const ats = [];
@@ -1141,6 +1159,9 @@ function buildOverviewData(scope, fetchErrors = new Map()) {
     const slice = sliceDay(sliceAgg, ymd, sliceKey);
     // 所选日没有用量的账户不占行（拉取失败的由 applyOverviewErrors 补一行错误提示）
     if (!(slice.tokens > 0)) continue;
+    if (a.kind === "opencode") {
+      openCodeWorkspaces.push(hit.rangeKey === scope.aggKey ? hit.entry.agg.modelPerformance : null);
+    }
     totalTokens += slice.tokens;
     totalUsd += slice.usd;
     entries.push({
@@ -1203,7 +1224,9 @@ function buildOverviewData(scope, fetchErrors = new Map()) {
       totalUsd,
       rows: entries.map((e) => e.row),
       hourlySources: entries.map((e) => e.hourlySource),
-      models: trayModelRows(entries.map(entry => entry.models), dayModelPerformance(codexHit, scope)),
+      hasOpenCodeUsage: openCodeWorkspaces.length > 0,
+      models: trayModelRows(entries.map(entry => entry.models), dayModelPerformance(codexHit, scope),
+        mergeOpenCodePerformance(openCodeWorkspaces)),
     },
     at: ats.length ? Math.min(...ats) : 0,
   };
@@ -1299,10 +1322,14 @@ async function loadOverviewInner({ force = false, viewing = false } = {}) {
     const peeked = peek.agg(a.id);
     // 已失效账户无法再同步事件库，syncedAt 停在最后一次成功时间，按有效期会永远过期。
     // 有缓存就直接用，避免拉取后写缓存广播再把总览打进下一轮加载。
-    if (peeked && a.status && a.status.alive === false) continue;
-    if (!needsDayFetch(peeked, rule)) continue;
+    const inactive = peeked && a.status?.alive === false;
+    const refresh = !inactive && (needsDayFetch(peeked, rule) || peeked?.entry.agg.timingBackfillPending);
+    const missingDayTiming = a.kind === "opencode"
+      && (peeked?.rangeKey !== scope.aggKey || !peeked.entry.agg.modelPerformance);
+    if (!refresh && !missingDayTiming) continue;
     jobs.push(
-      fetchCursorAggregate(a, scope.aggKey, { ...aggRange, force: fetchForce }).catch((error) => {
+      fetchCursorAggregate(a, scope.aggKey, { ...aggRange, force: fetchForce,
+        archiveOnly: !refresh && (inactive || !!peeked?.entry.agg.modelPerformance) }).catch((error) => {
         fetchErrors.set(a.id, resetError(error));
       })
     );

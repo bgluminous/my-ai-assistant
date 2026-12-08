@@ -356,14 +356,14 @@ test("Cursor and OpenCode usage show equivalent costs while retaining coverage a
     coverageStart: Date.now() - 86400000, reconciliation: { state: "matched", date: "2026-11-09" } };
   const cursorAgg = { ...scan(20).aggregate, totalActualUsd: 3,
     models: [{ ...scan(20).aggregate.models[0], actualUsd: 3 }] };
-  const assertNoSpending = () => {
+  const assertNoSpending = (performance = true) => {
     assert.equal(f.el("#usage-results").querySelector("#card-actual"), null);
     assert.equal(f.el("#usage-results").querySelector("#sum-actual"), null);
     assert.doesNotMatch(f.el("#usage-results").textContent, /实际支出|记录成本|实扣/);
     assert.doesNotMatch(f.el("#usage-overview").textContent, /实际支出|记录成本|实扣/);
     const body = f.el("#usage-body");
     const visibleColumns = body.closest("table").querySelectorAll("thead th:not([hidden])").length;
-    assert.equal(visibleColumns, 7);
+    assert.equal(visibleColumns, performance ? 9 : 7);
     for (const row of body.children) assert.equal(row.children.length, visibleColumns);
   };
   f.api.choose(["o"]); f.api.renderCursorAccount(opencode, agg, Date.now());
@@ -374,7 +374,7 @@ test("Cursor and OpenCode usage show equivalent costs while retaining coverage a
   assert.match(f.el("#usage-meta").textContent, /历史缺口/);
   assert.match(f.el("#usage-meta").textContent, /官方模型 Token 总量核对一致/);
   f.api.choose(["c"]); f.api.renderCursorAccount(cursor, cursorAgg, Date.now());
-  assertNoSpending();
+  assertNoSpending(false);
   assert.equal(f.el("#sum-equivalent").textContent, "$20.00");
   assert.equal(f.el("#sum-plan").textContent, "$20 · 1.0×");
   f.api.choose(["o", "c"]); f.api.seed([["o", { agg }], ["c", { agg: cursorAgg }]]);
@@ -406,6 +406,36 @@ test("OpenCode refresh uses only its workspace archive IPC and does not send cre
   assert.ok(call); assert.equal(call.args.accountId, "o"); assert.equal(call.args.mode, "full");
   assert.equal("token" in call.args, false); assert.equal("refreshToken" in call.args, false);
   assert.equal(f.calls.some(c => c.cmd === "cursor_usage_fetch"), false);
+});
+
+test("OpenCode model details pool selected workspaces and distinguish ChatGPT on the same model", async () => {
+  const a = account("a", "opencode", "go"), b = account("b", "opencode", "go");
+  const f = await fixture([a, b]);
+  const logs = (modelOutputMs, estimatedResponses, firstTokenCounts) => ({
+    ...scan(10).aggregate, source: "opencode", modelPerformance: { fixture: {
+      modelResponses: 1, modelOutputTokens: 600, modelOutputMs, estimatedResponses, firstTokenCounts,
+    } },
+  });
+  const first = logs(5000, 0, { 1000: 3 }), second = logs(6000, 1, { 9000: 1 });
+  const model = () => f.el("#usage-body").firstElementChild;
+  f.api.choose(["a"]); f.api.renderCursorAccount(a, first, Date.now());
+  assert.equal(model().children[7].textContent, "1.00");
+  assert.equal(model().children[8].textContent, "OpenCode120.0");
+  f.api.choose(["b"]); f.api.renderCursorAccount(b, second, Date.now());
+  assert.equal(model().children[8].textContent, "OpenCode≈100.0");
+  const local = { ...scan(1), modelPerformance: { fixture: {
+    turns: 1, firstTokenMs: 800, firstTokenMedianMs: 800, modelResponses: 1, modelOutputTokens: 40, modelOutputMs: 1000,
+  } } };
+  f.api.seed([["a", { agg: first }], ["b", { agg: second }], ["local", { scan: local }]]);
+  f.api.choose(["a", "b"]); f.api.renderOverviewMerged();
+  assert.equal(model().children[7].textContent, "1.00");
+  assert.match(model().children[7].title, /4 个有效请求/);
+  assert.equal(model().children[8].textContent, "OpenCode≈109.1");
+  assert.match(model().children[8].querySelector("[title]").title, /2 个有效请求，其中 1 个/);
+  f.api.choose(["a", "b", "local"]); f.api.renderOverviewMerged();
+  assert.match(model().children[7].textContent, /ChatGPT0\.80OpenCode1\.00/);
+  assert.match(model().children[8].textContent, /ChatGPT.*40\.0.*OpenCode≈109\.1/);
+  assert.equal(f.el("#usage-body").children.length, 1);
 });
 
 

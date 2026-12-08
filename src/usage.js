@@ -28,6 +28,7 @@ import {
   getCachedScan as cacheGetScan,
   getCachedClaudeScan as cacheGetClaudeScan,
   modelOutputSpeeds,
+  mergeOpenCodePerformance,
   fetchCursorAggregate,
   fetchArchivedAggregate,
   listDeletedUsage,
@@ -583,33 +584,59 @@ function renderBreakdown(agg) {
       .join("");
 }
 
-function performanceCells(stats) {
-  const { turns = 0, firstTokenMs, firstTokenMedianMs } = stats || {};
-  const speeds = modelOutputSpeeds(stats);
+function performanceCells(codex, openCode, showSources) {
   const format = (value, digits) => Number.isFinite(value) ? value.toLocaleString(locale(), {
     minimumFractionDigits: digits, maximumFractionDigits: digits,
   }) : "—";
-  const cell = (number, hint) => `<td class="num" title="${escapeHtml(hint)}">${number}</td>`;
-  const median = turns && firstTokenMedianMs != null ? firstTokenMedianMs / 1000 : null;
-  const latencyHint = turns
-    ? translate("usage.firstTokenSummary", format(firstTokenMs / turns / 1000, 2), fmtInt(turns))
-    : translate("usage.noFirstTokenSamples");
-  const speedLine = (label, hint, { rate, samples }) =>
-    `<span class="output-speed-line" title="${escapeHtml(translate(hint, fmtInt(samples)))}"><span class="muted">${escapeHtml(translate(label))}</span><span>${format(rate, 1)}</span></span>`;
-  return cell(format(median, 2), latencyHint)
-    + '<td class="num"><span class="output-speeds">'
-    + speedLine("usage.modelOutputSpeed", "usage.modelOutputSamples", speeds.model)
-    + speedLine("usage.visibleReplySpeed", "usage.outputSpeedSamples", speeds.reply)
-    + '</span></td>';
+  const line = ({ label, value, hint }) =>
+    `<span class="output-speed-line" title="${escapeHtml(hint)}"><span class="muted">${escapeHtml(label)}</span><span>${value}</span></span>`;
+  const stacked = items => '<td class="num"><span class="output-speeds">' + items.map(line).join("") + '</span></td>';
+  const latencies = [], speeds = [];
+  if (codex || !openCode) {
+    const { turns = 0, firstTokenMs, firstTokenMedianMs } = codex || {};
+    latencies.push({ label: "ChatGPT", value: format(turns && firstTokenMedianMs != null ? firstTokenMedianMs / 1000 : null, 2),
+      hint: turns ? translate("usage.firstTokenSummary", format(firstTokenMs / turns / 1000, 2), fmtInt(turns))
+        : translate("usage.noFirstTokenSamples") });
+    const { model, reply } = modelOutputSpeeds(codex);
+    for (const [metric, label, hint] of [
+      [model, "usage.modelOutputSpeed", "usage.modelOutputSamples"],
+      [reply, "usage.visibleReplySpeed", "usage.outputSpeedSamples"],
+    ]) {
+      speeds.push({ label: (showSources ? "ChatGPT · " : "") + translate(label), value: format(metric.rate, 1),
+        hint: translate(hint, fmtInt(metric.samples)) });
+    }
+  }
+  if (openCode) {
+    const { turns = 0, firstTokenMs, firstTokenMedianMs, estimatedResponses = 0 } = openCode;
+    const { model } = modelOutputSpeeds(openCode);
+    latencies.push({ label: "OpenCode", value: format(turns ? firstTokenMedianMs / 1000 : null, 2),
+      hint: translate("usage.openCodeFirstTokenSummary", fmtInt(turns), format(turns ? firstTokenMs / turns / 1000 : null, 2)) });
+    speeds.push({ label: "OpenCode", value: (estimatedResponses ? "≈" : "") + format(model.rate, 1),
+      hint: translate("usage.openCodeSpeedSamples", fmtInt(model.samples), fmtInt(estimatedResponses)) });
+  }
+  const latencyCell = showSources ? stacked(latencies)
+    : `<td class="num" title="${escapeHtml(latencies[0].hint)}">${latencies[0].value}</td>`;
+  return latencyCell + stacked(speeds);
 }
 
-function renderModelDetails(models, modelPerformance) {
+function renderModelDetails(models, modelPerformance, openCodePerformance = null) {
   const body = el("#usage-body");
   body.replaceChildren();
-  const showPerformance = modelPerformance !== null;
+  const showPerformance = modelPerformance !== null || openCodePerformance !== null;
   el("#usage-first-token").hidden = !showPerformance;
   el("#usage-output-speed").hidden = !showPerformance;
   const metrics = new Map(Object.entries(modelPerformance || {}));
+  const extraModels = new Set([...metrics.keys(), ...(openCodePerformance?.keys() || [])]);
+  const cells = model => {
+    const codex = metrics.get(model);
+    const openCode = openCodePerformance?.get(model);
+    if (openCodePerformance && !openCode && !codex) {
+      const latency = escapeHtml(translate("usage.openCodeFirstTokenSummary", fmtInt(0), "—"));
+      const speed = escapeHtml(translate("usage.openCodeSpeedSamples", fmtInt(0), fmtInt(0)));
+      return `<td class="num" title="${latency}">—</td><td class="num" title="${speed}">—</td>`;
+    }
+    return performanceCells(codex, openCode, modelPerformance !== null && openCodePerformance !== null);
+  };
   for (const m of models) {
     const tr = document.createElement("tr");
     const priceTag = m.priced
@@ -623,14 +650,14 @@ function renderModelDetails(models, modelPerformance) {
       ${tokenCostCell(m.outputTokens, m.outputUsd, m.priced)}
       <td class="num" title="${fmtInt(m.totalTokens)}">${fmtTokens(m.totalTokens)}</td>
       <td class="num">${m.priced ? fmtUsd(m.equivalentUsd) : "—"}</td>
-      ${showPerformance ? performanceCells(metrics.get(m.model)) : ""}`;
-    metrics.delete(m.model);
+      ${showPerformance ? cells(m.model) : ""}`;
+    extraModels.delete(m.model);
     body.append(tr);
   }
   // A timed reply can exist before a usage row arrives, or on the other side of midnight.
-  for (const [model, stats] of metrics) {
+  for (const model of extraModels) {
     const tr = document.createElement("tr");
-    tr.innerHTML = `<td>${escapeHtml(model)}</td>${'<td class="num">—</td>'.repeat(6)}${performanceCells(stats)}`;
+    tr.innerHTML = `<td>${escapeHtml(model)}</td>${'<td class="num">—</td>'.repeat(6)}${cells(model)}`;
     body.append(tr);
   }
 }
@@ -645,12 +672,12 @@ let lastAggRender = null; // 单位切换时用当前数据即时重绘
  * 总览按账户分段，缺省使用 agg 单列。
  * 各模型等价费用饼图直接取合并后的 agg.models，不区分来源。
  */
-function renderAggregate(agg, { metaText, plan, dailySources, modelPerformance = null }) {
+function renderAggregate(agg, { metaText, plan, dailySources, modelPerformance = null, openCodePerformance = null }) {
   const sources =
     dailySources != null
       ? dailySources
       : [{ label: translate("usage.usage"), totalTokens: agg.totalTokens, daily: agg.daily || [], hourly: agg.hourly || [] }];
-  lastAggRender = { agg, opts: { metaText, plan, dailySources: sources, modelPerformance } };
+  lastAggRender = { agg, opts: { metaText, plan, dailySources: sources, modelPerformance, openCodePerformance } };
   el("#usage-skeleton").hidden = true;
   el("#usage-results").hidden = false;
   el("#sum-equivalent").textContent = fmtUsd(agg.totalEquivalentUsd);
@@ -669,7 +696,7 @@ function renderAggregate(agg, { metaText, plan, dailySources, modelPerformance =
   el("#sum-unpriced").textContent = translate("usage.tokens", agg.unpricedModels, fmtTokens(agg.unpricedTokens));
   el("#usage-meta").textContent = metaText || "";
 
-  renderModelDetails(agg.models, modelPerformance);
+  renderModelDetails(agg.models, modelPerformance, openCodePerformance);
   renderBreakdown(agg);
   renderCharts(agg, sources);
 }
@@ -1955,6 +1982,7 @@ function renderOverviewMerged() {
   const cursorAccounts = active.cursorAccounts;
   const aggs = [];
   const ats = [];
+  const openCodeWorkspaces = [];
   let planUsd = null;
   let cursorCount = 0;
   let deletedCount = 0;
@@ -1971,6 +1999,7 @@ function renderOverviewMerged() {
     if (!r || !r.agg) continue;
     cursorCount += 1;
     takeCursor(r);
+    if (a.kind === "opencode") openCodeWorkspaces.push(r.agg.modelPerformance);
   }
   // 与账单表同一口径：有用量或读取失败时显示；已知月费不依赖这轮读取是否成功。
   if (active.includeDeleted) {
@@ -2009,6 +2038,7 @@ function renderOverviewMerged() {
   const title = selection === "all" ? translate("usage.allSources") : isDeletedSelection() ? translate("usage.deletedAccounts") : translate("usage.selectedSources");
   renderAggregate(merged, {
     modelPerformance: active.localKeys.includes("local") ? overviewResults.get("local")?.scan?.modelPerformance || {} : null,
+    openCodePerformance: openCodeWorkspaces.length ? mergeOpenCodePerformance(openCodeWorkspaces) : null,
     plan: { monthlyUsd: planUsd, equivalentUsd: merged.totalEquivalentUsd },
     metaText: translate("usage.combinedEquivalentCostsAtOfficialApiRates", title, rangeText(), sources.join(" + "), tail),
     dailySources: collectDailySources(),
@@ -2088,7 +2118,8 @@ async function loadOverview(force, seq) {
     const prev = previous.get(a.id);
     const agg = (cached && cached.agg) || (prev && prev.agg) || null;
     const at = cached ? cached.at : prev && prev.at;
-    const fresh = !force && !!cached && Date.now() - cached.at < ttl;
+    const fresh = !force && !!cached && Date.now() - cached.at < ttl
+      && (a.kind !== "opencode" || (cached.agg.modelPerformance && !cached.agg.timingBackfillPending));
     overviewResults.set(a.id, { state: fresh ? "ok" : "pending", agg, at });
   }
   // 本地扫描来源（Codex / Claude）：缓存种子，与 Cursor 账户同一口径
@@ -2197,7 +2228,8 @@ async function loadOverview(force, seq) {
     if (deletedFailed) warns.push(translate("usage.deletedAccountsWithUnreadableUsage", deletedFailed));
     for (const key of localFailed) warns.push(translate("usage.scanFailed", LOCAL_SOURCES[key].mergedName));
     if (warns.length) setStatus("warn", () => translate("usage.seeTheTableAboveCachedDataIs", warns.join("；")));
-    else if (merged.models.length === 0 && !Object.keys(lastAggRender?.opts.modelPerformance || {}).length) setStatus("warn", () => translate("usage.noUsageRecordsInThisDateRange"));
+    else if (!merged.models.length && !Object.keys(lastAggRender?.opts.modelPerformance || {}).length
+      && !lastAggRender?.opts.openCodePerformance?.size) setStatus("warn", () => translate("usage.noUsageRecordsInThisDateRange"));
     else if (selection === "all" && !cursorAccounts.length && !deletedShown) {
       setStatus("", () => translate("usage.noOnlineUsageAccountsAddedTheOverview"));
     } else clearStatus();
@@ -2221,6 +2253,7 @@ function renderCursorAccount(account, agg, at) {
       : check?.state === "different" ? translate("usage.totalsDifferFromTheOfficialSummaryFor", check.date)
       : check?.state === "unavailable" ? translate("usage.officialSummaryComparisonTemporarilyUnavailable") : "";
     renderAggregate(agg, {
+      openCodePerformance: mergeOpenCodePerformance([agg.modelPerformance]),
       plan: { monthlyUsd: accountPlanInfo(account).monthlyUsd, equivalentUsd: agg.totalEquivalentUsd },
       metaText: accountLabel(account) + " · " + rangeText() + translate("usage.workspaceUsageIncludesAllMembersAndService") + first
         + coverage + reconciliation + translate("usage.theFirstSyncCoversThePast30"),

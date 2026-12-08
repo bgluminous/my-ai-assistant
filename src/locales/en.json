@@ -1264,6 +1264,8 @@
     "usage.modelOutputSamples": "Includes reasoning, text and tool arguments. Estimated from the first to last output of each response, weighted by output time. Excludes tool execution and waits between requests. Measured responses: {0}.",
     "usage.firstTokenSummary": "Mean latency {0} s · Measured turns {1}. Excludes timed context compaction before the first token.",
     "usage.noFirstTokenSamples": "No measured turns",
+    "usage.openCodeFirstTokenSummary": "OpenCode workspace · {0} measured requests. Mean time to first token: {1} s.",
+    "usage.openCodeSpeedSamples": "OpenCode workspace · {0} measured requests. For {1} of them, output time was estimated by subtracting first-token latency from total duration.",
     "usage.outputSpeedSamples": "ChatGPT final text tokens divided by total output time across {0} measured replies",
     "usage.modelsEquivalentCostsAtOfficialApiRates": "{0} · {1} · {2} models · Equivalent costs at official API rates. {3}.",
     "usage.mon": "Mon",

@@ -394,6 +394,36 @@ test("Tray shows a multi-day usage slice immediately and reads speeds only from 
   }
 });
 
+test("tray uses only the selected day's OpenCode timings when a multi-day aggregate is cached", async () => {
+  const account = { id: "workspace", kind: "opencode", note: "Workspace", status: { alive: true } };
+  const metric = (tokens, estimated = 0) => ({ modelOutputTokens: tokens, modelOutputMs: 1000,
+    modelResponses: 1, estimatedResponses: estimated, firstTokenCounts: { 100: 1 } });
+  const model = { model: "shared", totalTokens: 100, equivalentUsd: 1 };
+  const aggregate = { ...scan(100).aggregate, source: "opencode", models: [model] };
+  const f = await fixture("tray_panel", { accounts: [account], ipc: (cmd, args) => {
+    if (cmd !== "opencode_usage_fetch") return;
+    const performance = args.mode === "read"
+      ? { shared: metric(args.start === f.usageData.dayStartMs(0) ? 120 : 100, 1) }
+      : { "wide-only": metric(900) };
+    return { agg: { ...aggregate, modelPerformance: performance }, syncedAt: Date.now() };
+  } });
+  const { dayStartMs, localYmd } = f.usageData;
+  aggregate.daily = [0, -1].map(day => ({ date: localYmd(dayStartMs(day)), tokens: 100, equivalentUsd: 1,
+    models: [{ model: "shared", tokens: 100, equivalentUsd: 1 }] }));
+  await f.usageData.fetchOpenCodeAggregate(account, "0");
+  f.api.choose("overview");
+  for (const day of [0, -1]) {
+    if (day) f.api.shiftDay(day);
+    await f.api.loadOverview();
+    const report = f.hooks.renders.at(-1);
+    assert.equal(report.models.some(row => row.name === "wide-only"), false);
+    const speed = report.models.find(row => row.name === "shared").speeds.openCode;
+    assert.equal(speed.rate, day ? 100 : 120);
+    assert.equal(speed.estimated, 1);
+    assert.ok(f.calls.some(c => c.cmd === "opencode_usage_fetch" && c.args.mode === "read" && c.args.start === dayStartMs(day)));
+  }
+});
+
 test("switching days during a speed backfill starts the new day immediately and keeps its loading state", async () => {
   const today = deferred(), yesterday = deferred(), wide = scan(500);
   const f = await fixture("tray_panel", { ipc: (cmd, args) => {
