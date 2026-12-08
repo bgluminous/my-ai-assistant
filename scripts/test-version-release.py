@@ -104,6 +104,68 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(list(self.scratch.iterdir()), [], 'Temporary files must be cleaned')
         return result
 
+    def run_linux_window_smoke(self, search, *, expected=0, app=None, shorten_timeout=False):
+        stubs = {
+            'openbox': 'exit 0\n',
+            'xdotool': search,
+            'wmctrl': 'printf "%s\\n" "$@" > window-closed\n',
+            'smoke-app': app or 'echo "smoke fixture started" >&2\n'
+                                'while [ ! -f window-closed ]; do sleep .05; done\n',
+        }
+        env = dict(self.env)
+        if shorten_timeout:
+            result = subprocess.run([self.shell, '-c', 'command -v timeout'], cwd=self.work,
+                                    env=env, capture_output=True, text=True, timeout=10, check=True)
+            env['SMOKE_TEST_TIMEOUT'] = result.stdout.strip()
+            stubs['timeout'] = '[ "$1" = 60 ] || exit 2\nshift\nexec "$SMOKE_TEST_TIMEOUT" 2 "$@"\n'
+        for name, body in stubs.items():
+            self.write(f'test-bin/{name}', '#!/bin/sh\n' + body)
+            (self.bin / name).chmod(0o755)
+        return self.run_sh('ci/smoke-linux-window.sh', './test-bin/smoke-app', expected=expected, env=env)
+
+    def test_linux_window_smoke_retries_bad_window_and_empty_search(self):
+        self.run_linux_window_smoke('''
+if [ ! -f bad-window ]; then
+    touch bad-window
+    echo 'X Error of failed request: BadWindow (invalid Window parameter)' >&2
+    exit 1
+fi
+if [ ! -f no-match ]; then
+    touch no-match
+    exit 1
+fi
+printf '4194307\\n4194308\\n'
+''')
+        self.assertTrue((self.work / 'bad-window').is_file())
+        self.assertTrue((self.work / 'no-match').is_file())
+        self.assertEqual((self.work / 'window-closed').read_text().splitlines(), ['-ic', '0x400003'])
+
+    def test_linux_window_smoke_reports_persistent_bad_window_at_timeout(self):
+        result = self.run_linux_window_smoke('''
+echo search >> search-attempts
+echo 'X Error of failed request: BadWindow (invalid Window parameter)' >&2
+exit 1
+''', expected=1, shorten_timeout=True)
+        self.assertGreater(len((self.work / 'search-attempts').read_text().splitlines()), 1)
+        self.assertIn('Timed out waiting for a visible main window', result.stderr)
+        self.assertFalse((self.work / 'window-closed').exists())
+
+    def test_linux_window_smoke_reports_unexpected_search_error_immediately(self):
+        result = self.run_linux_window_smoke('''
+echo search >> search-attempts
+echo 'Error: Cannot open display' >&2
+exit 1
+''', expected=1)
+        self.assertEqual((self.work / 'search-attempts').read_text().splitlines(), ['search'])
+        self.assertIn('Cannot open display', result.stderr)
+        self.assertFalse((self.work / 'window-closed').exists())
+
+    def test_linux_window_smoke_fails_if_application_exits_before_opening(self):
+        result = self.run_linux_window_smoke('exit 1\n', expected=1, shorten_timeout=True,
+                                             app='echo "smoke fixture exited" >&2\nexit 7\n')
+        self.assertIn('Application exited before a visible main window appeared', result.stderr)
+        self.assertIn('smoke fixture exited', result.stderr)
+
     def gate(self, branch=None, expected=0, env=None):
         return self.run_sh('scripts/version-publish/check-version.sh', '--branch',
                            branch or self.branch, expected=expected, env=env)

@@ -26,9 +26,37 @@ if [ "${2:-}" = tray ]; then
 fi
 env HOME="$smoke_home" "$binary" --autostart >"$work/app.log" 2>&1 &
 app_pid=$!
-# The X11 application class stays the same across localized window titles.
-window=$(timeout 60 xdotool search --sync --onlyvisible --classname '^my-ai-assistant$' | head -n 1)
-if [ -z "$window" ]; then cat "$work/app.log" >&2; exit 1; fi
+# The application class is stable across locales. A window can disappear while
+# xdotool walks the X11 tree, so retry that search within the same 60-second limit.
+search_log="$work/window-search.log"
+window=$(timeout 60 sh -c '
+    while kill -0 "$1" 2>/dev/null; do
+        if matches=$(LC_ALL=C xdotool search --onlyvisible --classname "^my-ai-assistant$" 2>"$2"); then
+            if [ -n "$matches" ]; then
+                printf "%s\n" "$matches" | head -n 1
+                exit 0
+            fi
+        else
+            status=$?
+            # No match exits with status 1 and no error message.
+            [ "$status" -eq 1 ] || exit "$status"
+            if [ -s "$2" ] && ! grep -Fq "BadWindow (invalid Window parameter)" "$2"; then
+                exit "$status"
+            fi
+        fi
+        sleep .25
+    done
+    echo "Application exited before a visible main window appeared" >&2
+    exit 1
+' wait-for-main-window "$app_pid" "$search_log") || {
+    status=$?
+    if [ "$status" -eq 124 ]; then
+        echo "Timed out waiting for a visible main window (60 seconds)" >&2
+    fi
+    if [ -s "$search_log" ]; then cat "$search_log" >&2; fi
+    cat "$work/app.log" >&2
+    exit 1
+}
 # WM_DELETE_WINDOW exercises the real main-window close handler.
 wmctrl -ic "$(printf '0x%x' "$window")"
 for i in $(seq 1 40); do
