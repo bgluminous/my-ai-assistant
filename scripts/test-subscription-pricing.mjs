@@ -33,6 +33,13 @@ async function fixture(initialAccounts = [], { charts = false, devices = [] } = 
     assert.ok(node, `Unknown element ${selector}`);
     return node;
   };
+  for (const select of document.querySelectorAll("#usage-range-custom select")) {
+    Object.defineProperty(select, "value", { writable: true, value: "" });
+  }
+  for (const field of document.querySelectorAll("#usage-range-custom input, #usage-range-custom select")) {
+    field.setCustomValidity = message => { field.validationMessage = message; };
+    field.reportValidity = () => !field.validationMessage;
+  }
   const hooks = { noop() {}, cache: new Map(), scans: new Map(), cursorUsage: new Map(), deletedRecords: [], devices, theme: "#123456" };
   const chartInstances = new Map(), frames = new Map();
   let frameId = 0;
@@ -72,7 +79,7 @@ async function fixture(initialAccounts = [], { charts = false, devices = [] } = 
     escapeHtml: String, kindLabel: String, iconAction: () => document.createElement("button"),
     resetError: String, chartAnimMs: () => 0,
   };
-  const context = vm.createContext({ console, document, hooks, Chart, Element: dom.Element, CustomEvent: dom.CustomEvent,
+  const context = vm.createContext({ console, document, hooks, Chart, Date, Element: dom.Element, CustomEvent: dom.CustomEvent,
     getComputedStyle: () => ({ getPropertyValue: () => hooks.theme }),
     requestAnimationFrame: callback => { const id = ++frameId; frames.set(id, callback); return id; },
     cancelAnimationFrame: id => frames.delete(id),
@@ -89,13 +96,15 @@ async function fixture(initialAccounts = [], { charts = false, devices = [] } = 
   const language = await i18nFixture(context);
   await sharedModule.link(() => language);
   await sharedModule.evaluate();
-  for (const name of ["topSlices", "colorFor", "compactTokens", "fmtShare"]) shared[name] = sharedModule.namespace[name];
+  for (const name of ["topSlices", "colorFor", "compactTokens", "fmtShare", "tickDate"]) shared[name] = sharedModule.namespace[name];
   const seams = `
-    ${charts ? "" : "renderCharts ="} renderBreakdown = applyVisibility = syncRangeControls = hooks.noop;
+    ${charts ? "" : "renderCharts ="} renderBreakdown = applyVisibility = hooks.noop;
     getCachedLocal = (key) => hooks.cache.get(key) || null;
     export { renderOverviewTable, renderOverviewMerged, renderLocalScan, renderCursorAccount, refreshUsage, loadView,
       destroyUsageCharts, scheduleUsageChartResize };
-    export function customRange(start, end) { period = "custom"; customStart = parseYmd(start); customEnd = parseYmd(end); }
+    export function setCustomRange(start, until) {
+      period = "custom"; setCustomHours(new Date(start), new Date(until));
+    }
     export function choose(keys = [], mode = "month", visible = true) {
       selectedKeys.clear(); for (const key of keys) selectedKeys.add(key);
       syncSelection(); period = mode; panelVisible = visible; lastAttemptAt = Date.now();
@@ -125,6 +134,7 @@ async function fixture(initialAccounts = [], { charts = false, devices = [] } = 
         : name === "onAccountsChanged" ? fn => { changed = fn; }
         : name === "getRefreshIntervalMinutes" ? () => 0
         : name === "refreshAccounts" ? async ids => { calls.push({ cmd: "refreshAccounts", ids: [...ids] }); }
+        : name === "openRawEvents" ? options => { hooks.rawBill = options; }
         : name === "confirmDialog" ? async dialog => { hooks.confirmation = dialog; return false; }
         : name === "syncError" ? String : hooks.noop);
     }, { context }));
@@ -147,7 +157,8 @@ async function fixture(initialAccounts = [], { charts = false, devices = [] } = 
     for (const fn of events.get("panelshown") || []) fn({ detail: { id } });
     await tick();
   };
-  return { api, el, calls, hooks, charts: chartInstances, format: modules.get("./account_format.js").namespace,
+  return { api, el, calls, hooks, charts: chartInstances, usageData: modules.get("./usage_data.js").namespace,
+    format: modules.get("./account_format.js").namespace,
     dispatch(type, detail) { context.window.dispatchEvent({ type, detail }); },
     flushFrames() {
       for (let count = 0; frames.size && count < 10; count++) {
@@ -420,9 +431,9 @@ test("OpenCode model details pool selected workspaces and distinguish ChatGPT on
   const model = () => f.el("#usage-body").firstElementChild;
   f.api.choose(["a"]); f.api.renderCursorAccount(a, first, Date.now());
   assert.equal(model().children[7].textContent, "1.00");
-  assert.equal(model().children[8].textContent, "OpenCode120.0");
+  assert.equal(model().children[8].textContent, "120.0");
   f.api.choose(["b"]); f.api.renderCursorAccount(b, second, Date.now());
-  assert.equal(model().children[8].textContent, "OpenCode≈100.0");
+  assert.equal(model().children[8].textContent, "≈100.0");
   const local = { ...scan(1), modelPerformance: { fixture: {
     turns: 1, firstTokenMs: 800, firstTokenMedianMs: 800, modelResponses: 1, modelOutputTokens: 40, modelOutputMs: 1000,
   } } };
@@ -430,14 +441,213 @@ test("OpenCode model details pool selected workspaces and distinguish ChatGPT on
   f.api.choose(["a", "b"]); f.api.renderOverviewMerged();
   assert.equal(model().children[7].textContent, "1.00");
   assert.match(model().children[7].title, /4 个有效请求/);
-  assert.equal(model().children[8].textContent, "OpenCode≈109.1");
-  assert.match(model().children[8].querySelector("[title]").title, /2 个有效请求，其中 1 个/);
+  assert.equal(model().children[8].textContent, "≈109.1");
+  assert.match(model().children[8].title, /2 个有效请求，其中 1 个/);
   f.api.choose(["a", "b", "local"]); f.api.renderOverviewMerged();
   assert.match(model().children[7].textContent, /ChatGPT0\.80OpenCode1\.00/);
   assert.match(model().children[8].textContent, /ChatGPT.*40\.0.*OpenCode≈109\.1/);
+  assert.deepEqual(Array.from(model().children[8].querySelectorAll(".muted"), label => label.textContent),
+    ["ChatGPT · 模型输出（估算）", "ChatGPT · 可见回复正文", "OpenCode"]);
   assert.equal(f.el("#usage-body").children.length, 1);
 });
 
+test("mixed model rows omit source labels when only one source has samples", async () => {
+  const f = await fixture([account("work", "opencode", "go")]);
+  const local = scan();
+  local.modelPerformance = {
+    "gpt-model": { turns: 1, firstTokenMs: 3190, firstTokenMedianMs: 3190, modelResponses: 1,
+      modelOutputTokens: 430, modelOutputMs: 10000, messages: 1, contentTokens: 606, outputMs: 10000 },
+    "workspace-model": { turns: 0, modelResponses: 0, messages: 0 },
+  };
+  const workspace = { ...scan().aggregate, modelPerformance: {
+    "workspace-model": { firstTokenCounts: { 3300: 1 }, modelResponses: 1,
+      modelOutputTokens: 651, modelOutputMs: 10000, estimatedResponses: 0 },
+  } };
+  f.api.seed([["work", { agg: workspace }], ["local", { scan: local }]]);
+  f.api.choose(["work", "local"]); f.api.renderOverviewMerged();
+
+  const rows = new Map(Array.from(f.el("#usage-body").children, row =>
+    [row.children[0].firstChild.textContent.trim(), row]));
+  const values = name => Array.from(rows.get(name).children).slice(7).map(cell => cell.textContent);
+  assert.deepEqual(values("gpt-model"), ["3.19", "模型输出（估算）43.0可见回复正文60.6"]);
+  assert.deepEqual(values("workspace-model"), ["3.30", "65.1"]);
+  assert.deepEqual(values("fixture"), ["—", "—"]);
+  assert.match(rows.get("gpt-model").children[7].title, /1 个有效回合/);
+  assert.match(rows.get("workspace-model").children[8].title, /1 个有效请求/);
+});
+
+
+async function customHourControls() {
+  const f = await fixture([account("cur", "cursor", "pro")]);
+  f.api.choose(["cur"]);
+  f.el('[data-period="custom"]').click();
+  await tick();
+  f.calls.length = 0;
+  return f;
+}
+
+function applyHours(f, day, start, end) {
+  f.el("#usage-range-start").value = f.el("#usage-range-end").value = day;
+  f.el("#usage-start-hour").value = String(start);
+  f.el("#usage-end-hour").value = String(end);
+  f.el("#usage-range-apply").click();
+}
+
+function useTimeZone(t, zone) {
+  const previous = process.env.TZ;
+  process.env.TZ = zone;
+  t.after(() => {
+    if (previous === undefined) delete process.env.TZ;
+    else process.env.TZ = previous;
+  });
+}
+
+test("today's custom 24:00 endpoint survives refresh and paging", async t => {
+  const day = "2025-06-14";
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse(day + "T10:16") });
+  const f = await customHourControls();
+  applyHours(f, day, 0, 24);
+  await tick();
+  const lastQuery = () => f.calls.findLast(call => call.cmd === "cursor_usage_fetch").args;
+  assert.equal(lastQuery().end, Date.now());
+  assert.equal(f.el("#usage-end-hour").value, "24");
+  t.mock.timers.setTime(Date.parse(day + "T12:30"));
+  await f.api.refreshUsage();
+  assert.equal(lastQuery().end, Date.now());
+  f.el("#usage-range-prev").click();
+  f.el("#usage-range-next").click();
+  assert.equal(f.el("#usage-range-start").value, day);
+  assert.equal(f.el("#usage-end-hour").value, "24");
+  t.mock.timers.setTime(Date.parse("2025-06-15T01:30"));
+  await f.api.refreshUsage();
+  assert.equal(lastQuery().end, Date.parse(day + "T24:00") - 1);
+});
+
+test("manually entered future dates are rejected at either endpoint", async t => {
+  const today = "2025-06-14";
+  const tomorrow = "2025-06-15";
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse(today + "T10:16") });
+  const f = await customHourControls();
+  f.el("#usage-start-hour").value = "0";
+  f.el("#usage-end-hour").value = "24";
+  for (const [start, end, invalid] of [
+    [today, tomorrow, "#usage-range-end"],
+    [tomorrow, today, "#usage-range-start"],
+  ]) {
+    f.el("#usage-range-start").value = start;
+    f.el("#usage-range-end").value = end;
+    f.el("#usage-range-apply").click();
+    await tick();
+    assert.equal(f.el(invalid).getAttribute("aria-invalid"), "true");
+    assert.match(f.el(invalid).validationMessage, /不能晚于今天/);
+    assert.equal(f.calls.length, 0);
+  }
+  applyHours(f, today, 0, 24);
+  await tick();
+  const query = f.calls.findLast(call => call.cmd === "cursor_usage_fetch").args;
+  assert.equal(query.end, Date.now());
+  assert.equal(f.el("#usage-end-hour").value, "24");
+  assert.equal(f.el("#usage-range-start").hasAttribute("aria-invalid"), false);
+  assert.equal(f.el("#usage-range-end").hasAttribute("aria-invalid"), false);
+});
+
+test("paging across New York's repeated hour restores the selected interval", async t => {
+  useTimeZone(t, "America/New_York");
+  const f = await customHourControls();
+  applyHours(f, "2025-11-02", 2, 3);
+  await tick();
+  f.el("#usage-range-prev").click();
+  await tick();
+  const { start, end } = f.calls.findLast(call => call.cmd === "cursor_usage_fetch").args;
+  assert.equal(start, Date.parse("2025-11-02T01:00-04:00"));
+  assert.equal(end + 1, Date.parse("2025-11-02T02:00-05:00"));
+  f.el("#usage-range-next").click();
+  assert.equal(f.el("#usage-start-hour").value, "2");
+  assert.equal(f.el("#usage-end-hour").value, "3");
+});
+
+for (const [zone, day, previous] of [
+  ["Australia/Lord_Howe", "2025-10-05", "1"],
+  ["Antarctica/Troll", "2025-03-30", "0"],
+]) {
+  test(`paging skips missing hour boundaries in ${zone}`, async t => {
+    useTimeZone(t, zone);
+    const f = await customHourControls();
+    applyHours(f, day, 3, 4);
+    f.el("#usage-range-prev").click();
+    assert.equal(f.el("#usage-start-hour").value, previous);
+    assert.equal(f.el("#usage-end-hour").value, "3");
+    f.el("#usage-range-next").click();
+    assert.equal(f.el("#usage-start-hour").value, "3");
+    assert.equal(f.el("#usage-end-hour").value, "4");
+    await tick();
+  });
+}
+
+test("Lord Howe's missing 02:00 is invalid at either end of a query", async t => {
+  useTimeZone(t, "Australia/Lord_Howe");
+  const f = await customHourControls();
+  for (const [start, end, field] of [[2, 3, "#usage-start-hour"], [1, 2, "#usage-end-hour"]]) {
+    applyHours(f, "2025-10-05", start, end);
+    await tick();
+    assert.equal(f.el(field).getAttribute("aria-invalid"), "true");
+    assert.match(f.el(field).validationMessage, /整点/);
+    assert.equal(f.calls.length, 0);
+  }
+  applyHours(f, "2025-10-05", 1, 3);
+  await tick();
+  const { start, end } = f.calls.findLast(call => call.cmd === "cursor_usage_fetch").args;
+  assert.equal(end + 1 - start, 90 * 60_000);
+  assert.equal(f.el("#usage-end-hour").hasAttribute("aria-invalid"), false);
+});
+
+test("custom hours reach each source with the same cutoff and crop the trend axis", async () => {
+  const f = await fixture([account("cur", "cursor", "pro"), account("oc", "opencode", "go")], { charts: true });
+  f.api.choose([]);
+  const start = "2025-02-06T22:00";
+  const cases = [
+    ["2025-02-07T01:00", 3, "2/6 22:00", "2/7 00:00"],
+    ["2025-02-08T22:00", 48, "2/6 22:00", "2/8 21:00"],
+    ["2025-02-08T23:00", 3, "2025-02-06", "2025-02-08"],
+  ];
+  for (const [until, count, first, last] of cases) {
+    f.api.setCustomRange(start, until);
+    f.calls.length = 0;
+    await f.api.loadView(true);
+    const chart = f.charts.get("chart-daily");
+    assert.equal(chart.data.labels.length, count);
+    assert.equal(chart.data.labels[0], first);
+    assert.equal(chart.data.labels.at(-1), last);
+    const calls = new Map(f.calls.map(({ cmd, args }) => [cmd, args]));
+    for (const cmd of ["cursor_usage_fetch", "opencode_usage_fetch"]) {
+      assert.equal(calls.get(cmd).start, Date.parse(start));
+      assert.equal(calls.get(cmd).end, Date.parse(until) - 1);
+    }
+    for (const cmd of ["codex_scan_sessions", "claude_scan_sessions"]) {
+      assert.equal(calls.get(cmd).sinceMs, Date.parse(start));
+      assert.equal(calls.get(cmd).untilMs, Date.parse(until));
+      assert.equal(calls.get(cmd).requireTimestamp, true);
+    }
+  }
+});
+
+test("opening a cached bill uses its query cutoff and keeps the displayed time range", async () => {
+  const cursor = account("cur", "cursor", "pro");
+  const f = await fixture([cursor]);
+  const now = new Date();
+  const start = new Date(now).setHours(now.getHours() - 2, 0, 0, 0);
+  const until = new Date(now).setHours(now.getHours() + 1, 0, 0, 0);
+  const cutoff = now.getTime() - 300_000;
+  f.api.choose([cursor.id]);
+  f.api.setCustomRange(start, until);
+  await f.usageData.fetchCursorAggregate(cursor, f.usageData.usageRangeKey(start, until), { start, end: cutoff });
+  f.el("#usage-raw").click();
+  assert.equal(f.hooks.rawBill.start, start);
+  assert.equal(f.hooks.rawBill.end, cutoff);
+  const label = f.hooks.rawBill.rangeText();
+  f.api.choose([cursor.id], "day");
+  assert.equal(f.hooks.rawBill.rangeText(), label);
+});
 
 test("all ranges show monthly fees and ratios with a uniform table format", async () => {
   const accounts = [account("g", "codex", "pro"), account("o", "opencode", "go"),
@@ -447,7 +657,7 @@ test("all ranges show monthly fees and ratios with a uniform table format", asyn
     ["local", { scan: scan(200) }], ["local-claude", { scan: scan(0) }]]);
   for (const mode of ["day", "week", "month", "all", "custom"]) {
     f.api.choose([], mode);
-    if (mode === "custom") f.api.customRange("2026-11-09", "2026-11-10");
+    if (mode === "custom") f.api.setCustomRange("2026-11-09T00:00", "2026-11-11T00:00");
     f.api.renderOverviewTable(); f.api.renderOverviewMerged();
     assert.equal(f.el("#card-plan").hidden, false);
     assert.equal(f.el("#sum-plan").textContent, "$210 · 1.0×");

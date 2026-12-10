@@ -1114,7 +1114,7 @@ td.account-actions { white-space: nowrap; }
 }
 .span-tabs .seg { padding: 6px 16px; font-size: 12.5px; }
 
-/* 时间范围导航：上一个 / 下一个周期按钮夹着当前区间名称；自定义模式下为两个日期输入 + 查询 */
+/* 时间范围导航与自定义日期、小时选择 */
 .range-nav { display: inline-flex; align-items: center; gap: 2px; max-width: 100%; }
 .range-nav .icon-action { flex: none; }
 .range-nav .icon-action + .range-label { margin-left: 0; }
@@ -1130,8 +1130,9 @@ td.account-actions { white-space: nowrap; }
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
-.range-custom { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 8px; max-width: 100%; }
-.range-custom input[type="date"] {
+.range-custom { flex: 1 0 100%; display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.range-endpoint { display: inline-flex; align-items: center; gap: 4px; }
+.range-custom :is(input, select) {
   width: auto;
   background: var(--field-bg);
   border: 1px solid var(--border);
@@ -1141,7 +1142,8 @@ td.account-actions { white-space: nowrap; }
   font-family: var(--font-sans);
   font-size: 12.5px;
 }
-.range-custom input[type="date"]:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--ring); }
+.range-custom :is(input, select):focus-visible { outline: none; box-shadow: 0 0 0 3px var(--ring); }
+.range-custom [aria-invalid="true"] { border-color: var(--bad); }
 
 .chip-row { display: flex; flex-wrap: wrap; gap: 8px; max-width: 100%; }
 #usage-sources { min-width: 0; }

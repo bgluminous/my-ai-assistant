@@ -50,9 +50,7 @@ import {
   USAGE_PRICING_CHANGED_EVENT,
   CODEX_USAGE_CHANGED_EVENT,
   forgetUsageCacheFromEvent,
-  todayRangeKey,
-  dayRangeKey,
-  multiDayRangeKey,
+  usageRangeKey,
   dayStartMs,
   localYmd,
   addLocalDays,
@@ -81,9 +79,9 @@ import { syncError } from "./usage_sync.js";
 // - 单选一项：专属视图——单个 Cursor 账户（可生成快照）/ 本地 Codex 或 Claude 用量分析（带目录
 //   输入与重新扫描）/「已删除」（全部已删除账户合并）；
 // - 选中两项及以上：所选来源的合并视图，结构与全部总览相同（卡片 / 图表 / 明细 + 各来源账单表）。
-// 时间范围 = 周期（日 / 周 / 月 / 全部）+ 左右滑动一个周期，或自定义起止日期（按区间长度平移）；
-// 默认「日」= 今天。缓存键：今天 today:YYYY-MM-DD（与托盘共用）、已结束的单日 day:YYYY-MM-DD、
-// 多日 range:首日_末日、全部 "0"。不超过两天的区间按小时柱图（后端按区间内日期给出 hourly），
+// 时间范围 = 周期（日 / 周 / 月 / 全部）+ 左右滑动一个周期，或自定义起止整点（按区间长度平移）。
+// 默认「日」= 今天。完整自然日与托盘共用缓存，自定义的部分日期按起止时刻单独缓存。
+// 不超过 48 小时的区间按小时柱图（后端按区间内日期给出 hourly），
 // 其余按日柱图，周 / 月按完整日历区间列轴（未到的日子留空）。所有柱图横轴统一从左到右由旧到新。
 //
 // 缓存策略：与托盘总览共用 usage_data.js（内存 + localStorage，缓存键前缀由该模块统一维护）。
@@ -106,6 +104,7 @@ import { syncError } from "./usage_sync.js";
 //    定时刷新只有 accounts.js 一个定时器，本页不再自带定时器（同一间隔两条链会重复拉取）。
 
 const DEFAULT_TTL_MS = DEFAULT_USAGE_TTL_MS; // 未开启定时刷新时的结果缓存有效期
+const HOUR_MS = 3_600_000;
 const OVERVIEW_CONCURRENCY = 2;
 // 账户刷新触发的用量预取：缓存比这更新鲜就跳过（防与刚完成的拉取重复走网络）
 const PREFETCH_MIN_AGE_MS = 60_000;
@@ -114,12 +113,10 @@ const PREFETCH_MIN_AGE_MS = 60_000;
 const selectedKeys = new Set();
 let selection = "all";
 // 时间范围：period 为周期类型，anchor 为周期内任意一天（本地 0 点），日 / 周 / 月由它定位当前区间，
-// 左右滑动即移动 anchor 一个周期；custom 用 customStart / customEnd（本地 0 点，含末日），
-// 滑动按区间长度平移；all 无区间。
+// 自定义区间按本地日历整点保存，起点含、终点不含。实际查询截止时间逐次计算。
 let period = "day"; // "day" | "week" | "month" | "all" | "custom"
 let anchor = new Date(dayStartMs(0));
-let customStart = new Date(dayStartMs(-6));
-let customEnd = new Date(dayStartMs(0));
+let customHours = null;
 let loadSeq = 0; // 加载序号，防止过期的异步结果覆盖新视图
 let loading = false;
 let panelVisible = false;
@@ -375,100 +372,108 @@ function weekStart(d) {
   const offset = (base.getDay() + 6) % 7; // 周一 = 0
   return addLocalDays(base, -offset);
 }
-/**
- * 当前区间的首日与末日（本地 0 点 Date，末日含当天）；「全部」返回 null。
- * 周 / 月为完整日历周期（本周 / 本月含尚未到来的日子），拉取与轴标签各自截到今天。
- */
+/** 所有有界区间均含 start、不含 until。周 / 月的坐标轴覆盖完整日历周期。 */
 function currentRange() {
   if (isAllPeriod()) return null;
-  if (period === "custom") return { startDate: customStart, endDate: customEnd };
-  if (period === "day") return { startDate: anchor, endDate: anchor };
+  if (period === "custom") {
+    return { start: dateAtCalendarHour(customHours.start), until: dateAtCalendarHour(customHours.until) };
+  }
+  if (period === "day") return { start: anchor, until: addLocalDays(anchor, 1) };
   if (period === "week") {
     const start = weekStart(anchor);
-    return { startDate: start, endDate: addLocalDays(start, 6) };
+    return { start, until: addLocalDays(start, 7) };
   }
   const start = new Date(anchor.getFullYear(), anchor.getMonth(), 1);
-  return { startDate: start, endDate: new Date(anchor.getFullYear(), anchor.getMonth() + 1, 0) };
+  return { start, until: new Date(anchor.getFullYear(), anchor.getMonth() + 1, 1) };
 }
-/** 区间天数（含首末日）；「全部」为 0。 */
-function rangeDays() {
-  const r = currentRange();
-  if (!r) return 0;
-  return Math.round((r.endDate.getTime() - r.startDate.getTime()) / 86_400_000) + 1;
+function nextLocalHour(date) {
+  const next = new Date(date);
+  next.setHours(next.getHours() + 1, 0, 0, 0);
+  return next;
 }
-/** 区间是否包含今天（进行中的数据，柱图高亮当前小时）。 */
-function rangeIncludesToday() {
-  const r = currentRange();
-  if (!r) return true;
-  const today = dayStartMs(0);
-  return r.startDate.getTime() <= today && today <= r.endDate.getTime();
+// 用 UTC 字段给本地日历上的小时编号，翻页跨度不受相邻两页的时差变化影响。
+function calendarHour(date, hour = date.getHours()) {
+  const clock = new Date(0);
+  clock.setUTCFullYear(date.getFullYear(), date.getMonth(), date.getDate());
+  return clock.setUTCHours(hour) / HOUR_MS;
 }
-/** 不超过两天的区间按小时柱图，其余按日柱图。 */
-function isHourlyMode() {
-  const days = rangeDays();
-  return days > 0 && days <= 2;
+function dateAtCalendarHour(hour) {
+  for (;; hour++) {
+    const clock = new Date(hour * HOUR_MS);
+    if (!Number.isFinite(clock.getTime())) return clock;
+    // 去掉 Z 后按本地钟面解析。跳时中的边界都顺延到同一个有效整点。
+    const local = new Date(clock.toISOString().slice(0, -1));
+    if (local.getMinutes() === 0 && calendarHour(local) === hour) return local;
+  }
 }
-/** 单日区间所展示的那一天（本地 YYYY-MM-DD）；多日区间返回首日。 */
-function focusYmd() {
-  const r = currentRange();
-  return localYmd(r ? r.startDate : new Date());
+function hourLabel(hour) {
+  return String(hour).padStart(2, "0") + ":00";
 }
-/**
- * Cursor 聚合的缓存键：全部为 "0"；单日为 today:YYYY-MM-DD（今天，与托盘共用）或
- * day:YYYY-MM-DD（已结束的完整自然日）；多日为 range:首日_末日（含未到来的日子也按日历区间命名）。
- */
+function customEndParts(until) {
+  const day = new Date(until.getTime() - 1);
+  const hour = localYmd(day) === localYmd(until) ? until.getHours() : 24;
+  return { day, hour };
+}
+function setCustomHours(start, until) {
+  const end = customEndParts(until);
+  customHours = { start: calendarHour(start), until: calendarHour(end.day, end.hour) };
+}
+function isHourlyMode(range = currentRange()) {
+  return !!range && range.until - range.start <= 48 * HOUR_MS;
+}
+/** 后端以本地日期和小时分桶。跳过不存在的小时，回拨时同名小时只显示一次。 */
+function hourlySlots(range) {
+  const slots = [];
+  for (let date = range.start; date < range.until; date = nextLocalHour(date)) {
+    slots.push({ ymd: localYmd(date), hour: date.getHours() });
+  }
+  return slots;
+}
 function rangeKey() {
   const r = currentRange();
-  if (!r) return "0";
-  const start = localYmd(r.startDate);
-  const end = localYmd(r.endDate);
-  if (start === end) return start === localYmd() ? todayRangeKey(start) : dayRangeKey(start);
-  return multiDayRangeKey(start, end);
+  return r ? usageRangeKey(r.start.getTime(), r.until.getTime()) : "0";
 }
 /** 本地 Codex / Claude 扫描的缓存键：与 rangeKey 一致，「全部」为 all。 */
 function scanKey() {
   return isAllPeriod() ? "all" : rangeKey();
 }
-/** 拉取用的毫秒闭区间：首日 0 点到末日 24 点前 1ms，末日在未来时截到当前时刻；「全部」不限。 */
-function rangeBounds() {
-  const r = currentRange();
+/** 事件库和逐笔账单使用毫秒闭区间，进行中的区间只查到当前时刻。 */
+function rangeBounds(r = currentRange(), asOf = Date.now()) {
   if (!r) return { start: null, end: null };
-  const end = Math.min(addLocalDays(r.endDate, 1).getTime() - 1, Date.now());
-  return { start: r.startDate.getTime(), end };
+  return { start: r.start.getTime(), end: Math.min(r.until.getTime() - 1, asOf) };
 }
 function fmtMd(d) {
   return d.toLocaleDateString(locale(), { month: "short", day: "numeric" });
 }
 /** 当前区间的可读名称（工具栏导航与结果区说明共用）。 */
-function rangeText() {
-  const r = currentRange();
+function rangeText(r = currentRange(), mode = period) {
   if (!r) return translate("usage.allTime");
   const todayMs = dayStartMs(0);
-  if (period === "day") {
-    const ms = r.startDate.getTime();
+  if (mode === "day") {
+    const ms = r.start.getTime();
     if (ms === todayMs) return translate("usage.today");
     if (ms === dayStartMs(-1)) return translate("trayPanel.yesterday2");
-    return weekdayDate(r.startDate);
+    return weekdayDate(r.start);
   }
-  if (period === "week") {
-    const prefix = weekStart(new Date(todayMs)).getTime() === r.startDate.getTime() ? translate("usage.thisWeek") : "";
-    return `${prefix}${fmtMd(r.startDate)} – ${fmtMd(r.endDate)}`;
+  if (mode === "week") {
+    const prefix = weekStart(new Date(todayMs)).getTime() === r.start.getTime() ? translate("usage.thisWeek") : "";
+    return `${prefix}${fmtMd(r.start)} – ${fmtMd(addLocalDays(r.until, -1))}`;
   }
-  if (period === "month") {
+  if (mode === "month") {
     const now = new Date(todayMs);
-    const current = now.getFullYear() === r.startDate.getFullYear() && now.getMonth() === r.startDate.getMonth();
-    return (current ? translate("usage.thisMonth") : "") + r.startDate.toLocaleDateString(locale(), { year: "numeric", month: "long" });
+    const current = now.getFullYear() === r.start.getFullYear() && now.getMonth() === r.start.getMonth();
+    return (current ? translate("usage.thisMonth") : "") + r.start.toLocaleDateString(locale(), { year: "numeric", month: "long" });
   }
-  const same = r.startDate.getTime() === r.endDate.getTime();
-  return same
-    ? weekdayDate(r.startDate)
-    : translate("usage.days", calendarDate(r.startDate), calendarDate(r.endDate), rangeDays());
+  const { day, hour } = customEndParts(r.until);
+  const endDate = localYmd(r.start) === localYmd(day) ? "" : calendarDate(day) + " ";
+  return `${calendarDate(r.start)} ${hourLabel(r.start.getHours())} – ${endDate}${hourLabel(hour)}`;
 }
 /** 按小时柱图的说明尾巴（结果区 meta 文案）。 */
 function hourlyTail() {
-  const days = rangeDays();
-  const scope = days === 1 ? translate("usage.theSelectedDay", focusYmd()) : translate("usage.bothDaysInThisRange");
-  return translate("usage.hourlyDistributionFor00002400", scope, rangeIncludesToday() ? translate("usage.currentHourHighlighted") : "");
+  const range = currentRange();
+  const now = Date.now();
+  const highlight = range.start <= now && now < range.until ? translate("usage.currentHourHighlighted") : "";
+  return translate("usage.hourlyDistributionInRange", highlight);
 }
 
 /**
@@ -584,13 +589,19 @@ function renderBreakdown(agg) {
       .join("");
 }
 
-function performanceCells(codex, openCode, showSources) {
+function performanceCells(codex, openCode) {
   const format = (value, digits) => Number.isFinite(value) ? value.toLocaleString(locale(), {
     minimumFractionDigits: digits, maximumFractionDigits: digits,
   }) : "—";
   const line = ({ label, value, hint }) =>
     `<span class="output-speed-line" title="${escapeHtml(hint)}"><span class="muted">${escapeHtml(label)}</span><span>${value}</span></span>`;
-  const stacked = items => '<td class="num"><span class="output-speeds">' + items.map(line).join("") + '</span></td>';
+  const cell = items => {
+    if (items.length === 1) {
+      const { value, hint } = items[0];
+      return `<td class="num" title="${escapeHtml(hint)}">${value}</td>`;
+    }
+    return '<td class="num"><span class="output-speeds">' + items.map(line).join("") + '</span></td>';
+  };
   const latencies = [], speeds = [];
   if (codex || !openCode) {
     const { turns = 0, firstTokenMs, firstTokenMedianMs } = codex || {};
@@ -602,7 +613,7 @@ function performanceCells(codex, openCode, showSources) {
       [model, "usage.modelOutputSpeed", "usage.modelOutputSamples"],
       [reply, "usage.visibleReplySpeed", "usage.outputSpeedSamples"],
     ]) {
-      speeds.push({ label: (showSources ? "ChatGPT · " : "") + translate(label), value: format(metric.rate, 1),
+      speeds.push({ label: (openCode ? "ChatGPT · " : "") + translate(label), value: format(metric.rate, 1),
         hint: translate(hint, fmtInt(metric.samples)) });
     }
   }
@@ -614,9 +625,7 @@ function performanceCells(codex, openCode, showSources) {
     speeds.push({ label: "OpenCode", value: (estimatedResponses ? "≈" : "") + format(model.rate, 1),
       hint: translate("usage.openCodeSpeedSamples", fmtInt(model.samples), fmtInt(estimatedResponses)) });
   }
-  const latencyCell = showSources ? stacked(latencies)
-    : `<td class="num" title="${escapeHtml(latencies[0].hint)}">${latencies[0].value}</td>`;
-  return latencyCell + stacked(speeds);
+  return cell(latencies) + cell(speeds);
 }
 
 function renderModelDetails(models, modelPerformance, openCodePerformance = null) {
@@ -627,15 +636,17 @@ function renderModelDetails(models, modelPerformance, openCodePerformance = null
   el("#usage-output-speed").hidden = !showPerformance;
   const metrics = new Map(Object.entries(modelPerformance || {}));
   const extraModels = new Set([...metrics.keys(), ...(openCodePerformance?.keys() || [])]);
+  const withSamples = stats =>
+    (stats?.turns > 0 || stats?.modelResponses > 0 || stats?.messages > 0) ? stats : null;
   const cells = model => {
-    const codex = metrics.get(model);
-    const openCode = openCodePerformance?.get(model);
+    const codex = withSamples(metrics.get(model));
+    const openCode = withSamples(openCodePerformance?.get(model));
     if (openCodePerformance && !openCode && !codex) {
       const latency = escapeHtml(translate("usage.openCodeFirstTokenSummary", fmtInt(0), "—"));
       const speed = escapeHtml(translate("usage.openCodeSpeedSamples", fmtInt(0), fmtInt(0)));
       return `<td class="num" title="${latency}">—</td><td class="num" title="${speed}">—</td>`;
     }
-    return performanceCells(codex, openCode, modelPerformance !== null && openCodePerformance !== null);
+    return performanceCells(codex, openCode);
   };
   for (const m of models) {
     const tr = document.createElement("tr");
@@ -701,9 +712,8 @@ function renderAggregate(agg, { metaText, plan, dailySources, modelPerformance =
   renderCharts(agg, sources);
 }
 
-/** 按日图的横轴天数（仅多日跨度使用；今天 / 昨天走 24h 小时图）。全部 = 0（从最早日期起）。 */
 /**
- * 按日图横轴日期，从左到右由旧到新，与小时图 0:00 → 23:00 的方向一致。
+ * 按日图横轴日期与小时图都从左到右由旧到新。
  * 有界区间按完整日历区间列出（本周 / 本月尚未到来的日子留空）；「全部」从最早有数据的日期到今天。
  */
 function dailyAxisLabels(sources) {
@@ -712,8 +722,8 @@ function dailyAxisLabels(sources) {
   const range = currentRange();
   if (range) {
     const labels = [];
-    let cur = range.startDate;
-    while (cur.getTime() <= range.endDate.getTime() && labels.length < 3660) {
+    let cur = dayStart(range.start);
+    while (cur < range.until && labels.length < 3660) {
       labels.push(localYmd(cur));
       cur = addLocalDays(cur, 1);
     }
@@ -855,23 +865,17 @@ function collectDailySources() {
 function renderDailyChart(sources) {
   const t = chartTheme();
   const list = Array.isArray(sources) ? sources : [];
-  // 不超过两天的区间渲染逐小时柱，0:00 → 23:00 从左到右（两天则 48 根，今天未到时段留空），
-  // 其余区间按日渲染（同样从左到右由旧到新）；两种模式共用同一图表实例，切换时原地更新。
-  const hourlyMode = isHourlyMode();
+  const range = currentRange();
+  const hourlyMode = isHourlyMode(range);
   const dayLabel = rangeText();
   el("#chart-daily-title").textContent = hourlyMode ? translate("usage.hourlyTokens", dayLabel) : translate("usage.dailyTokens");
-  // 小时模式的槽位：{ ymd, hour }，跨两天时标签带日期前缀
+  // 只列出选中的小时。48 小时内也可能跨越三个本地日期。
   let slots = null;
   let labels;
   if (hourlyMode) {
-    slots = [];
-    const range = currentRange();
-    const days = rangeDays();
-    for (let d = 0; d < days; d += 1) {
-      const ymd = localYmd(addLocalDays(range.startDate, d));
-      for (let h = 0; h <= 23; h += 1) slots.push({ ymd, hour: h });
-    }
-    labels = slots.map((s) => (days > 1 ? `${tickDate(s.ymd)} ${s.hour}:00` : `${s.hour}:00`));
+    slots = hourlySlots(range);
+    const crossDay = slots[0].ymd !== slots[slots.length - 1].ymd;
+    labels = slots.map(s => (crossDay ? tickDate(s.ymd) + " " : "") + hourLabel(s.hour));
   } else {
     labels = dailyAxisLabels(list);
   }
@@ -1463,15 +1467,8 @@ function localPlanMonthlyUsd(key) {
  * 当前跨度下拉取 Cursor 账户聚合。force 跳过本地缓存并让后端立即增量同步事件库；
  * full 强制全量重拉（仅「刷新」按钮）。
  */
-function fetchAggregate(account, { force = false, full = false } = {}) {
-  const { start, end } = rangeBounds();
-  return fetchCursorAggregate(account, rangeKey(), { start, end, force, full });
-}
-
-/** 当前跨度下切片某个已删除账户保留的事件库（纯本地）。 */
-function fetchDeletedAggregate(record) {
-  const { start, end } = rangeBounds();
-  return fetchArchivedAggregate(record.accountId, { start, end });
+function fetchAggregate(account, { force = false, full = false } = {}, bounds = rangeBounds()) {
+  return fetchCursorAggregate(account, rangeKey(), { ...bounds, force, full });
 }
 
 /**
@@ -1606,8 +1603,16 @@ async function onEditDeletedPlan(record) {
  * 在用账户在弹窗里清除本地数据后，由 USAGE_LOCAL_CLEARED_EVENT 统一触发视图重载。
  */
 function openRawBill({ accountId, label, deleted, kind = "cursor" }) {
-  const { start, end } = rangeBounds();
-  void openRawEvents({ accountId, label, kind, deleted, start, end, rangeText });
+  const range = currentRange();
+  const mode = period;
+  // 打开进行中的自定义时段时，逐笔账单沿用聚合时的实际截止时间。
+  let asOf;
+  if (mode === "custom") {
+    const entry = deleted ? overviewResults.get(accountId) : cacheGetAgg(accountId, rangeKey());
+    asOf = entry?.queryEnd ?? undefined;
+  }
+  const bounds = rangeBounds(range, asOf);
+  void openRawEvents({ accountId, label, kind, deleted, ...bounds, rangeText: () => rangeText(range, mode) });
 }
 
 /**
@@ -1624,22 +1629,20 @@ function onLocalDataCleared(accountId) {
   else renderedFor = "";
 }
 
-/** 当前区间对应的本地扫描参数：「全部」不限起止，其余给首日 0 点与末日次日 0 点。 */
-function scanParams(home, force) {
-  const r = currentRange();
-  if (!r) return { days: null, home, force };
-  // 起点为区间首日 0 点，终点为末日次日 0 点（开区间）；缓存键与 Cursor 侧一致，由 scanKey 给出
+/** 本地扫描使用同一查询范围，其终点为开区间。 */
+function scanParams(home, force, { start, end } = rangeBounds()) {
+  if (start == null) return { days: null, home, force };
   return {
     key: scanKey(),
-    sinceMs: r.startDate.getTime(),
-    untilMs: addLocalDays(r.endDate, 1).getTime(),
+    sinceMs: start,
+    untilMs: end + 1,
     home,
     force,
   };
 }
 
-function fetchLocal(key, home, force) {
-  const options = { ...scanParams(home, force), ...(key === "local" ? { deviceIds: selectedDeviceIds() } : {}) };
+function fetchLocal(key, home, force, bounds) {
+  const options = { ...scanParams(home, force, bounds), ...(key === "local" ? { deviceIds: selectedDeviceIds() } : {}) };
   return LOCAL_SOURCES[key].fetch(options);
 }
 
@@ -2055,29 +2058,27 @@ let overviewSpanSig = "";
  * 已删除账户保留的数据：没有 localStorage 缓存，切片是纯本地操作——同跨度的上轮结果作种子
  * （previous），随后为每条记录发起切片，每条完成后重绘账单表与合并结果。总览与「已删除」视图共用。
  */
-function startDeletedJobs(previous, seq) {
+function startDeletedJobs(previous, seq, bounds) {
   for (const record of deletedRecords) {
     const prev = previous.get(record.accountId);
     overviewResults.set(record.accountId, {
       state: "pending",
       agg: (prev && prev.agg) || null,
       at: prev ? prev.at : record.syncedAt,
+      queryEnd: prev?.queryEnd,
     });
   }
   return deletedRecords.map((record) =>
-    fetchDeletedAggregate(record)
+    fetchArchivedAggregate(record.accountId, bounds)
       .then((entry) => {
         if (seq !== loadSeq) return;
-        overviewResults.set(record.accountId, { state: "ok", agg: entry.agg, at: entry.at });
+        overviewResults.set(record.accountId, { state: "ok", ...entry, queryEnd: bounds.end });
       })
       .catch((error) => {
         if (seq !== loadSeq) return;
         const prev = overviewResults.get(record.accountId) || {};
         overviewResults.set(record.accountId, {
-          state: "error",
-          error: resetError(error),
-          agg: prev.agg,
-          at: prev.at,
+          ...prev, state: "error", error: resetError(error),
         });
       })
       .then(() => {
@@ -2102,6 +2103,7 @@ function deletedFailedCount() {
  */
 async function loadOverview(force, seq) {
   const startKey = selectionKey();
+  const bounds = rangeBounds();
   const { cursorAccounts, localKeys, includeDeleted } = activeSources();
   el("#usage-overview").hidden = false;
   const spanSig = `${rangeKey()}:${scanKey()}`;
@@ -2145,13 +2147,13 @@ async function loadOverview(force, seq) {
       const switched = await refreshDeletedRecords();
       if (switched || seq !== loadSeq || selectionKey() !== startKey) return;
     }
-    deletedJobs = startDeletedJobs(previous, seq);
+    deletedJobs = startDeletedJobs(previous, seq, bounds);
   }
 
   // 2) 本地 Codex / Claude 扫描与各 Cursor 账户并行拉取，每个来源完成后立即合并重绘
   //   （有效期内的来源在 usage_data 中直接命中缓存，不会走网络）
   const scanJobs = localKeys.map((key) =>
-    fetchLocal(key, null, force)
+    fetchLocal(key, null, force, bounds)
       .then((entry) => {
         if (seq !== loadSeq) return;
         overviewResults.set(key, { state: "ok", scan: entry.scan, at: entry.at });
@@ -2182,7 +2184,7 @@ async function loadOverview(force, seq) {
       const acc = cursorAccounts[next];
       next += 1;
       try {
-        const entry = await fetchAggregate(acc, { force, full: force });
+        const entry = await fetchAggregate(acc, { force, full: force }, bounds);
         if (seq !== loadSeq) return;
         overviewResults.set(acc.id, { state: "ok", agg: entry.agg, at: entry.at });
       } catch (error) {
@@ -2674,7 +2676,23 @@ function cacheKeyAffectsCurrentView(key) {
 
 /* ---------- 初始化 ---------- */
 
-/** 把周期按钮、区间导航与自定义日期输入同步到当前范围状态。 */
+function clearRangeErrors() {
+  for (const field of el("#usage-range-custom").querySelectorAll('[aria-invalid="true"]')) {
+    field.setCustomValidity("");
+    field.removeAttribute("aria-invalid");
+  }
+}
+
+function updateRangeLimits() {
+  const now = new Date();
+  const range = currentRange();
+  el("#usage-range-next").disabled = !range || range.until > now;
+  if (period === "custom") {
+    el("#usage-range-start").max = el("#usage-range-end").max = localYmd(now);
+  }
+}
+
+/** 同步已应用的范围。时钟更新只调整上限，保留尚未提交的输入。 */
 function syncRangeControls() {
   for (const btn of el("#usage-period").querySelectorAll("[data-period]")) {
     const on = btn.dataset.period === period;
@@ -2684,15 +2702,16 @@ function syncRangeControls() {
   const range = currentRange();
   el("#usage-range-nav").hidden = !range;
   el("#usage-range-label").textContent = rangeText();
-  // 不能滑到未来：区间末日已到今天时禁用「下一个」
-  el("#usage-range-next").disabled = !range || range.endDate.getTime() >= dayStartMs(0);
+  updateRangeLimits();
+  clearRangeErrors();
   const custom = period === "custom";
   el("#usage-range-custom").hidden = !custom;
   if (custom) {
-    el("#usage-range-start").value = localYmd(customStart);
-    el("#usage-range-end").value = localYmd(customEnd);
-    el("#usage-range-end").max = localYmd();
-    el("#usage-range-start").max = localYmd();
+    const end = customEndParts(range.until);
+    el("#usage-range-start").value = localYmd(range.start);
+    el("#usage-start-hour").value = String(range.start.getHours());
+    el("#usage-range-end").value = localYmd(end.day);
+    el("#usage-end-hour").value = String(end.hour);
   }
 }
 
@@ -2714,59 +2733,80 @@ function resetRangeToToday() {
   if (panelVisible) loadView(false);
 }
 
-/** 切换周期：日 / 周 / 月以今天所在周期为起点，自定义沿用上次的起止日期。 */
+/** 日 / 周 / 月以今天所在周期为起点，自定义沿用上次应用的起止整点。 */
 function setPeriod(next) {
   if (!PERIODS.includes(next) || next === period) return;
   period = next;
+  if (next === "custom" && !customHours) {
+    const now = new Date();
+    setCustomHours(addLocalDays(now, -6), nextLocalHour(now));
+  }
   if (next !== "custom" && next !== "all") anchor = new Date(dayStartMs(0));
   applyRangeChange();
 }
 
-/** 左右滑动：日 / 周 / 月移动一个周期，自定义按区间长度平移；不越过今天。 */
+/** 自定义按选定的钟面小时数翻页，最晚可选到今天 24:00。 */
 function shiftRange(direction) {
   const range = currentRange();
   if (!range) return;
-  const today = dayStartMs(0);
-  if (direction > 0 && range.endDate.getTime() >= today) return;
+  const now = new Date();
+  if (direction > 0 && range.until > now) return;
   if (period === "day") anchor = addLocalDays(anchor, direction);
   else if (period === "week") anchor = addLocalDays(anchor, 7 * direction);
   else if (period === "month") anchor = new Date(anchor.getFullYear(), anchor.getMonth() + direction, 1);
   else {
-    const days = rangeDays();
-    let start = addLocalDays(customStart, days * direction);
-    let end = addLocalDays(customEnd, days * direction);
-    // 向后平移不越过今天：末日贴到今天，首日保持区间长度
-    if (end.getTime() > today) {
-      end = new Date(today);
-      start = addLocalDays(end, -(days - 1));
+    const span = customHours.until - customHours.start;
+    const step = direction * span;
+    let start = customHours.start + step;
+    // 整页都被跳过时，略过该空区间。
+    while (dateAtCalendarHour(start).getTime() === dateAtCalendarHour(start + span).getTime()) {
+      start += step;
     }
-    customStart = start;
-    customEnd = end;
+    if (direction > 0) start = Math.min(start, calendarHour(now, 24) - span);
+    customHours = { start, until: start + span };
   }
   applyRangeChange();
 }
 
-/** 自定义查询：读取两个日期输入，起止颠倒时自动交换，末日不晚于今天。 */
+function reportRangeError(field, message) {
+  field.setCustomValidity(translate(message));
+  field.setAttribute("aria-invalid", "true");
+  field.reportValidity();
+}
+
+function readRangeEndpoint(dateField, hourField, today) {
+  const dateText = dateField.value;
+  if (!dateText) {
+    reportRangeError(dateField, "usage.selectAStartDateAndAnEnd");
+    return null;
+  }
+  if (dateText > today) {
+    reportRangeError(dateField, "usage.dateAfterToday");
+    return null;
+  }
+  const hour = Number(hourField.value);
+  const date = new Date(`${dateText}T${hourLabel(hour)}:00`);
+  // 24:00 表示次日的起点；时区跳转也可能只跳过半个小时。
+  if (!Number.isFinite(date.getTime()) || date.getMinutes() !== 0
+      || (hour < 24 && (date.getHours() !== hour || localYmd(date) !== dateText))) {
+    reportRangeError(hourField, "usage.invalidLocalHour");
+    return null;
+  }
+  return date;
+}
+
 function applyCustomRange() {
-  const startText = el("#usage-range-start").value;
-  const endText = el("#usage-range-end").value;
-  if (!startText || !endText) {
-    setStatus("warn", () => translate("usage.selectAStartDateAndAnEnd"));
-    return;
-  }
-  let start = dayStart(parseYmd(startText));
-  let end = dayStart(parseYmd(endText));
-  if (!Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime())) {
-    setStatus("warn", () => translate("usage.invalidDate"));
-    return;
-  }
-  if (start.getTime() > end.getTime()) [start, end] = [end, start];
-  const today = new Date(dayStartMs(0));
-  if (end.getTime() > today.getTime()) end = today;
-  if (start.getTime() > end.getTime()) start = end;
-  customStart = start;
-  customEnd = end;
-  period = "custom";
+  clearRangeErrors();
+  const now = new Date();
+  const today = localYmd(now);
+  let start = readRangeEndpoint(el("#usage-range-start"), el("#usage-start-hour"), today);
+  if (!start) return;
+  let until = readRangeEndpoint(el("#usage-range-end"), el("#usage-end-hour"), today);
+  if (!until) return;
+  if (start > until) [start, until] = [until, start];
+  if (start.getTime() === until.getTime()) return reportRangeError(el("#usage-end-hour"), "usage.emptyTimeRange");
+  if (start > now) return reportRangeError(el("#usage-range-start"), "usage.futureTimeRange");
+  setCustomHours(start, until);
   applyRangeChange();
 }
 
@@ -2870,11 +2910,19 @@ export function initUsage() {
   el("#usage-range-prev").addEventListener("click", () => shiftRange(-1));
   el("#usage-range-next").addEventListener("click", () => shiftRange(1));
   el("#usage-range-apply").addEventListener("click", () => applyCustomRange());
-  for (const id of ["#usage-range-start", "#usage-range-end"]) {
-    el(id).addEventListener("keydown", (event) => {
-      if (event.key === "Enter") applyCustomRange();
-    });
+  for (const [selector, lastHour] of [["#usage-start-hour", 23], ["#usage-end-hour", 24]]) {
+    const select = el(selector);
+    for (let hour = 0; hour <= lastHour; hour++) {
+      select.append(new Option(hourLabel(hour), String(hour)));
+    }
   }
+  const customControls = el("#usage-range-custom");
+  customControls.addEventListener("input", clearRangeErrors);
+  customControls.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" || event.target === el("#usage-range-apply")) return;
+    event.preventDefault();
+    applyCustomRange();
+  });
   syncRangeControls();
   // 主窗口关闭到托盘后再打开：时间范围回到今天
   listen("main-window-shown", () => {
@@ -3027,6 +3075,7 @@ export function initUsage() {
   // 总览表「数据更新」列的相对时间随时间流逝定期重算（与账户页节奏一致），
   // 只改时间文本，不整表重绘
   setInterval(() => {
+    if (panelVisible && period === "custom") updateRangeLimits();
     for (const cell of el("#usage-overview-body").querySelectorAll(".usage-data-at")) {
       const at = Number(cell.dataset.at);
       if (at > 0) cell.textContent = relativeFromUnixSeconds(at / 1000);

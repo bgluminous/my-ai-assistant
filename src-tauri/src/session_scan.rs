@@ -34,10 +34,11 @@ pub fn is_jsonl_file(entry: &DirEntry) -> bool {
 
 /// 扫描的时间范围。起点：since_ms（unix 毫秒，可表达「本地自然日 0 点」这类固定时刻）
 /// 优先于 days 滚动窗口，两者皆无则不设起点；终点 until_ms 可选、开区间。
-/// 没有时间戳的行不受范围限制（计入合计，不进入按日序列）。
+/// 默认保留无时间戳的行；筛选部分日期时必须按事件时间归属。
 pub struct TimeRange {
     cutoff: Option<DateTime<Utc>>,
     until: Option<DateTime<Utc>>,
+    require_timestamp: bool,
 }
 
 impl TimeRange {
@@ -49,7 +50,13 @@ impl TimeRange {
         TimeRange {
             cutoff,
             until: until_ms.and_then(DateTime::from_timestamp_millis),
+            require_timestamp: false,
         }
+    }
+
+    pub fn with_required_timestamp(mut self, required: bool) -> Self {
+        self.require_timestamp = required;
+        self
     }
 
     pub(crate) fn bounds_ms(&self) -> (i64, i64) {
@@ -58,7 +65,7 @@ impl TimeRange {
 
     pub fn contains(&self, ts: Option<DateTime<Utc>>) -> bool {
         let Some(ts) = ts else {
-            return true;
+            return !self.require_timestamp;
         };
         if self.cutoff.is_some_and(|cut| ts < cut) {
             return false;

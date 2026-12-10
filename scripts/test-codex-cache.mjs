@@ -113,6 +113,41 @@ test("a Tray day can use another window's calendar range only for the same home 
   assert.equal(tray.api.peekScanForPastDay("2020-01-16"), null);
 });
 
+test("hour ranges stay distinct from each other and from the tray's complete day", async () => {
+  const storage = new Map(), calls = [];
+  const backend = async (cmd, args) => {
+    calls.push({ cmd, args });
+    if (cmd === "cursor_usage_fetch") return { agg: { totalTokens: 12, models: [] }, syncedAt: Date.now() };
+    return scan(20);
+  };
+  const { api } = await fixture(backend, storage);
+  const tray = (await fixture(backend, storage)).api;
+  const time = h => new Date(2025, 1, 6, h).getTime();
+  const morning = api.usageRangeKey(time(9), time(11));
+  const afternoon = api.usageRangeKey(time(13), time(15));
+  const full = api.usageRangeKey(time(0), time(24));
+  assert.notEqual(morning, afternoon);
+  assert.equal(full, "day:2025-02-06");
+  for (const fetch of [api.fetchCodexScan, api.fetchClaudeScan]) {
+    await fetch({ sinceMs: time(9), untilMs: time(11) });
+    await fetch({ sinceMs: time(13), untilMs: time(15) });
+    await fetch({ sinceMs: time(9), untilMs: time(11) });
+  }
+  assert.equal(calls.length, 4);
+  assert.ok(calls.every(({ args }) => args.requireTimestamp === true));
+  const account = { id: "cursor:test", kind: "cursor" };
+  await api.fetchCursorAggregate(account, morning, { start: time(9), end: time(11) - 1 });
+  api.purgeMissingAccounts([account]);
+  assert.equal(api.getCachedAgg(account.id, morning).agg.totalTokens, 12);
+  assert.equal(tray.getCachedAgg(account.id, morning).queryEnd, time(11) - 1);
+  assert.equal(tray.peekAggForDay(account.id, "2025-02-06"), null);
+  assert.equal(tray.peekScanForPastDay("2025-02-06"), null);
+  assert.equal(tray.peekClaudeScanForPastDay("2025-02-06"), null);
+  await api.fetchCodexScan({ sinceMs: time(0), untilMs: time(24) });
+  assert.equal(calls.at(-1).args.requireTimestamp, undefined);
+  assert.equal(tray.peekScanForPastDay("2025-02-06").rangeKey, full);
+});
+
 test("clearing reloads only the archive until an explicit scan or sync", async () => {
   const calls = [];
   const f = await fixture((cmd) => { calls.push(cmd); return Promise.resolve(scan(1)); });

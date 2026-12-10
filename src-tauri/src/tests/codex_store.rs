@@ -32,6 +32,26 @@ fn rows(items: Vec<(&str, WireRecord)>, device: Option<&str>, since: Option<i64>
     .0
 }
 #[test]
+fn custom_hours_count_only_timestamped_events_within_the_half_open_range() {
+    let start = 9 * 3_600_000;
+    let until = 11 * 3_600_000;
+    let mut undated = event("missing", start, 8).record;
+    if let Record::Usage { timestamp_ms, .. } = &mut undated {
+        *timestamp_ms = None;
+    }
+    let records: Vec<_> = [
+        event("early", start - 1, 1), event("first", start, 2),
+        event("last", until - 1, 4), event("next", until, 16), WireRecord::new(undated),
+    ].into_iter().map(|record| (A.to_owned(), record)).collect();
+    let sum = |range: TimeRange| {
+        aggregate_rows(records.clone(), None, &range).0.iter().map(|r| r.input).sum::<f64>()
+    };
+    let range = || TimeRange::new(None, Some(start), Some(until));
+    assert_eq!(sum(range().with_required_timestamp(true)), 6.0);
+    assert_eq!(sum(TimeRange::new(None, Some(until), Some(until + 3_600_000)).with_required_timestamp(true)), 16.0);
+    assert_eq!(sum(range()), 14.0);
+}
+#[test]
 fn copied_logs_and_forks_across_devices_count_once_before_filter() {
     let records = vec![
         (A, session("p", None, 0)),

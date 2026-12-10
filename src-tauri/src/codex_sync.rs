@@ -1524,6 +1524,7 @@ pub async fn query(
     days: Option<i64>,
     since_ms: Option<i64>,
     until_ms: Option<i64>,
+    require_timestamp: bool,
     home: Option<String>,
     device_ids: Vec<String>,
     scan: bool,
@@ -1540,7 +1541,7 @@ pub async fn query(
         };
         let count = files.len();
         let profile = cfg.profile()?;
-        let range = TimeRange::new(days, since_ms, until_ms);
+        let range = TimeRange::new(days, since_ms, until_ms).with_required_timestamp(require_timestamp);
         let (records, tiers, performance, model_outputs) = checked(generation, || {
             store::with_store(|s| {
                 if scan {
@@ -1608,12 +1609,13 @@ pub async fn codex_usage_query(
     days: Option<i64>,
     since_ms: Option<i64>,
     until_ms: Option<i64>,
+    require_timestamp: Option<bool>,
     device_id: Option<String>,
     device_ids: Option<Vec<String>>,
 ) -> Result<codex::CodexScan> {
     let _operation = crate::operations::begin()?;
     let selected = device_ids.unwrap_or_else(|| device_id.into_iter().collect());
-    query(days, since_ms, until_ms, None, selected, false).await
+    query(days, since_ms, until_ms, require_timestamp.unwrap_or(false), None, selected, false).await
 }
 #[tauri::command]
 pub fn codex_usage_devices() -> Result<Vec<DeviceView>> {

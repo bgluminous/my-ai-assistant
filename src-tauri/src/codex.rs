@@ -809,13 +809,14 @@ pub async fn codex_scan_sessions(
     days: Option<i64>,
     since_ms: Option<i64>,
     until_ms: Option<i64>,
+    require_timestamp: Option<bool>,
     home: Option<String>,
     device_id: Option<String>,
     device_ids: Option<Vec<String>>,
 ) -> Result<CodexScan, String> {
     let _operation = crate::operations::begin()?;
     let selected = device_ids.unwrap_or_else(|| device_id.into_iter().collect());
-    crate::codex_sync::query(days, since_ms, until_ms, home, selected, true).await
+    crate::codex_sync::query(days, since_ms, until_ms, require_timestamp.unwrap_or(false), home, selected, true).await
 }
 
 pub(crate) fn collect_sessions(home: Option<String>) -> (Vec<(String, ParsedFile)>, Vec<String>) {

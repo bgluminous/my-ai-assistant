@@ -86,6 +86,10 @@ coverage, authorization, and archive history, see the
 ## Usage Statistics
 
 Select one or more sources in **Usage**. Choose a day, week, month, all time, or a custom range.
+Custom ranges use local time. From 09:00 to 11:00, the chart includes the 09:00 and 10:00 hours.
+Choose 00:00 to 24:00 on the same date for a full day. The current hour includes usage so far.
+Ranges up to 48 hours show hourly bars. Longer ranges show daily bars limited to the chosen hours
+on the first and last days.
 The charts break down tokens and costs by model, source, and token type.
 
 - **ChatGPT devices** can be selected individually, together, or alongside other sources.

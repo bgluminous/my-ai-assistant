@@ -534,23 +534,27 @@ pub async fn claude_scan_sessions(
     days: Option<i64>,
     since_ms: Option<i64>,
     until_ms: Option<i64>,
+    require_timestamp: Option<bool>,
     home: Option<String>,
 ) -> Result<ClaudeScan, String> {
     let _operation = crate::operations::begin()?;
-    tauri::async_runtime::spawn_blocking(move || scan_sessions_blocking(days, since_ms, until_ms, home))
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        scan_sessions_blocking(days, since_ms, until_ms, require_timestamp.unwrap_or(false), home)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn scan_sessions_blocking(
     days: Option<i64>,
     since_ms: Option<i64>,
     until_ms: Option<i64>,
+    require_timestamp: bool,
     home: Option<String>,
 ) -> Result<ClaudeScan, String> {
     let table = pricing::load();
     let roots = claude_roots(home);
-    let range = TimeRange::new(days, since_ms, until_ms);
+    let range = TimeRange::new(days, since_ms, until_ms).with_required_timestamp(require_timestamp);
     let mut dedupe = Dedupe::new();
     let mut sessions: HashSet<String> = HashSet::new();
     let mut files_scanned = 0usize;

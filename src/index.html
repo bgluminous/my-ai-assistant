@@ -140,13 +140,6 @@
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
               </button>
             </div>
-            <!-- 自定义起止日期（含首末日，末日不晚于今天） -->
-            <div id="usage-range-custom" class="range-custom" hidden>
-              <input id="usage-range-start" type="date" data-i18n-aria-label="usage.startDate" />
-              <span class="muted small">～</span>
-              <input id="usage-range-end" type="date" data-i18n-aria-label="usage.endDate" />
-              <button id="usage-range-apply" class="secondary compact" type="button" data-i18n="usage.runQuery"></button>
-            </div>
             <div class="toolbar-side">
               <div class="usage-toolbar-meta">
                 <div id="usage-sync-inline" hidden>
@@ -178,6 +171,19 @@
               <button id="usage-refresh" class="icon-action" type="button" data-i18n-title="usage.recalculateThisViewAndRefreshTheAssociated" data-i18n-aria-label="usage.refresh">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
               </button>
+            </div>
+            <!-- 自定义起止整点，结束时间不含，可用当日 24:00 表示次日零点 -->
+            <div id="usage-range-custom" class="range-custom" hidden>
+              <div class="range-endpoint">
+                <input id="usage-range-start" type="date" required data-i18n-aria-label="usage.startDate" />
+                <select id="usage-start-hour" data-i18n-aria-label="usage.startHour" data-i18n-title="usage.startHour"></select>
+              </div>
+              <span class="muted small" aria-hidden="true">–</span>
+              <div class="range-endpoint">
+                <input id="usage-range-end" type="date" required data-i18n-aria-label="usage.endDate" />
+                <select id="usage-end-hour" data-i18n-aria-label="usage.endHour" data-i18n-title="usage.endHour"></select>
+              </div>
+              <button id="usage-range-apply" class="secondary compact" type="button" data-i18n="usage.runQuery"></button>
             </div>
           </div>
           <p id="usage-codex-device-error" class="status bad" role="status" hidden></p>

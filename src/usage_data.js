@@ -3,8 +3,8 @@ import { invoke, emit, listen } from "./shared.js";
 // 主窗口用量页与托盘总览共用的聚合缓存。
 // 内存 Map 仅本 WebView 有效；localStorage 同 origin 下主窗口 / 托盘互通。
 // Cursor 键：agg:${accountId}:${rangeKey}，rangeKey 为 0（全部）、today:YYYY-MM-DD（进行中的今天，
-//   数据随时间增长）、day:YYYY-MM-DD（已结束的完整自然日）或 range:首日_末日（周 / 月 / 自定义等
-//   多日区间，按日历区间命名）；托盘按日探查时还会回退到 7 / 30 等旧版天数键。
+//   数据随时间增长）、day:YYYY-MM-DD（完整自然日）、range:首日_末日（多个完整自然日）或
+//   hours:起点_终点（不完整的自然日，毫秒、终点不含）。托盘只从整日范围取日切片。
 //   Cursor 的数据源是后端按账户维护的本地用量事件库：任何区间都由后端从事件库切片，只有事件库
 //   过期 / 强制刷新时才联网同步（增量），切换区间不再联网；缓存条目的 at 取事件库的同步时间。
 // Codex 键末尾是排序、去重的设备 ID 列表；空串表示全部设备，与托盘共用。
@@ -104,6 +104,17 @@ export function dayRangeKey(ymd) {
 /** 多日区间的缓存键（首日与末日均含），周 / 月 / 自定义区间按日历区间命名。 */
 export function multiDayRangeKey(startYmd, endYmd) {
   return `range:${startYmd}_${endYmd}`;
+}
+
+/** 用所选边界命名，进行中的小时不会随查询时刻产生新键。untilMs 为开区间终点。 */
+export function usageRangeKey(startMs, untilMs) {
+  if (startMs !== todayStartMs(startMs) || untilMs !== todayStartMs(untilMs)) {
+    return `hours:${startMs}_${untilMs}`;
+  }
+  const first = localYmd(startMs);
+  const last = localYmd(untilMs - 1);
+  if (first !== last) return multiDayRangeKey(first, last);
+  return first === localYmd() ? todayRangeKey(first) : dayRangeKey(first);
 }
 
 function dailyOn(agg, ymd) {
@@ -268,7 +279,10 @@ export function fetchCursorAggregate(account, rangeKey, { start, end, force, ful
     "cursor_usage_fetch"
   )
     .then((result) => {
-      const entry = { agg: result.agg, at: Number(result.syncedAt) || Date.now(), ignoreApiModels: !!result.ignoreApiModels };
+      const entry = {
+        agg: result.agg, at: Number(result.syncedAt) || Date.now(),
+        queryEnd: end ?? null, ignoreApiModels: !!result.ignoreApiModels,
+      };
       // 旧请求晚于开关变更返回时，不允许覆盖新口径缓存。
       if (entry.ignoreApiModels === cursorUsageFilters.get(account.id)
         && revision === (accountCacheRevisions.get(account.id) || 0)) {
@@ -300,7 +314,7 @@ export function fetchOpenCodeAggregate(account, rangeKey, { start, end, force, f
     accountId: account.id, start: start ?? null, end: end ?? null,
     mode, maxAgeMs: ttlMs,
   }), "opencode_usage_fetch").then(result => {
-    const entry = { agg: result.agg, at: Number(result.syncedAt) || 0, ignoreApiModels: false };
+    const entry = { agg: result.agg, at: Number(result.syncedAt) || 0, queryEnd: end ?? null, ignoreApiModels: false };
     if (revision === (accountCacheRevisions.get(account.id) || 0)) {
       memAgg.set(key, entry);
       cacheStore("agg:" + key, entry);
@@ -401,17 +415,14 @@ export function exportUsageEventsCsv(fileName, content) {
 }
 
 /**
- * 扫描范围 -> 缓存键：起点 + 终点（开区间）按覆盖的自然日命名——单日为 today:（今天）或 day:
- * （已结束的日子），多日为 range:首日_末日；只有起点视为进行中的今天；否则为天数 / all。
+ * 双边界查询按所选范围命名；托盘只传今日零点时沿用进行中的今日键，否则为天数 / all。
  * 调用方也可直接给出 key。
  */
 function scanRangeKey(days, sinceMs, untilMs) {
   if (sinceMs != null && Number.isFinite(Number(sinceMs))) {
-    const startYmd = localYmd(Number(sinceMs));
-    if (untilMs == null) return todayRangeKey(startYmd);
-    const endYmd = localYmd(Number(untilMs) - 1);
-    if (startYmd !== endYmd) return multiDayRangeKey(startYmd, endYmd);
-    return startYmd === localYmd() ? todayRangeKey(startYmd) : dayRangeKey(startYmd);
+    const start = Number(sinceMs);
+    if (untilMs == null) return start === todayStartMs() ? todayRangeKey(localYmd(start)) : `hours:${start}_open`;
+    return usageRangeKey(start, Number(untilMs));
   }
   return days == null || days === 0 ? "all" : String(days);
 }
@@ -505,6 +516,7 @@ function makeScanSource({ prefix, command, codex = false }) {
         days: days == null || days === 0 ? null : days,
         sinceMs: sinceMs ?? null,
         untilMs: untilMs ?? null,
+        ...(rangeKey.startsWith("hours:") ? { requireTimestamp: true } : {}),
         home: h || null,
         ...(codex ? { deviceId: deviceId || null, deviceIds: deviceIds ?? null } : {}),
       }),
@@ -616,9 +628,9 @@ export function purgeAccountCache(accountId) {
   notifyUsageCache(USAGE_CACHE_PREFIX);
 }
 
-/** 从内存键 ${accountId}:${rangeKey} 取回账户 id（带日期的 today: / day: / range: 键自身含冒号）。 */
+/** 从含范围前缀的内存键取回账户 id，账户 id 本身也可以含冒号。 */
 function aggAccountIdFromMemKey(key) {
-  const m = /:(?:today|day|range):/.exec(key);
+  const m = /:(?:today|day|range|hours):/.exec(key);
   if (m) return key.slice(0, m.index);
   const last = key.lastIndexOf(":");
   return last >= 0 ? key.slice(0, last) : key;
