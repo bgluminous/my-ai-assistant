@@ -1,6 +1,6 @@
 [package]
 name = "my-ai-assistant"
-version = "2.2.1"
+version = "2.3.0"
 description = "Personal AI assistant: Cursor / ChatGPT usage and cost tracker"
 authors = ["BGLuminous"]
 license = "GPL-3.0-only"
@@ -47,6 +47,8 @@ age = { version = "0.12.1", default-features = false }
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
 gio = "0.18"
+gtk = "0.18"
+x11rb = "0.13"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

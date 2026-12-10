@@ -227,7 +227,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
             libdbus-1-dev libssl-dev libxdo-dev patchelf file rpm xdg-utils libfuse2 \
-            xvfb xauth xdotool wmctrl openbox dbus-x11 python3-gi python3-dbus
+            xvfb xauth x11-utils xdotool wmctrl openbox stalonetray dbus-x11 python3-gi python3-dbus
 
       - name: Test Linux clients and update formats
         if: runner.os == 'Linux'
@@ -312,7 +312,15 @@ jobs:
           for binary in "/usr/bin/$APP_NAME" "$PWD/dist/${APP_NAME}_${VERSION}_amd64.AppImage"; do
             xvfb-run -a dbus-run-session -- sh ci/smoke-linux-window.sh "$binary"
           done
+          cmp src-tauri/icons/128x128@2x.png \
+            /usr/share/gnome-shell/extensions/ai-assistant-tray@xilore.com/tray.png
+          node ci/test-gnome-tray-position.mjs
+          node --experimental-vm-modules ci/test-gnome-tray-connection.mjs
+          xvfb-run -a dbus-run-session -- sh ci/smoke-linux-window.sh "/usr/bin/$APP_NAME" shell
           xvfb-run -a dbus-run-session -- sh ci/smoke-linux-window.sh "/usr/bin/$APP_NAME" tray
+          xvfb-run -a dbus-run-session -- sh ci/smoke-linux-window.sh "/usr/bin/$APP_NAME" xembed
+          xvfb-run -a -s '-screen 0 2560x1440x24' dbus-run-session -- \
+            sh ci/smoke-linux-window.sh "/usr/bin/$APP_NAME" xembed-hidpi
           docker run --rm -v "$PWD/dist:/packages:ro" debian:12 sh -ec \
             'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y "/packages/$1"; dpkg-query -W "$2"' \
             sh "$deb" "$APP_NAME"

@@ -108,7 +108,11 @@ class ReleaseTests(unittest.TestCase):
         stubs = {
             'openbox': 'exit 0\n',
             'xdotool': search,
-            'wmctrl': 'printf "%s\\n" "$@" > window-closed\n',
+            'wmctrl': 'case "$1" in\n'
+                      '  -m) exit 0 ;;\n'
+                      '  -ic) printf "%s\\n" "$@" > window-closed ;;\n'
+                      '  *) exit 2 ;;\n'
+                      'esac\n',
             'smoke-app': app or 'echo "smoke fixture started" >&2\n'
                                 'while [ ! -f window-closed ]; do sleep .05; done\n',
         }

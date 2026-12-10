@@ -1,4 +1,6 @@
-"""Exercise the packaged application's real AppIndicator menu on an isolated session bus."""
+"""Exercise the packaged application with isolated Linux tray hosts."""
+import os
+import re
 import subprocess
 import sys
 import time
@@ -7,7 +9,7 @@ from pathlib import Path
 import dbus
 import dbus.service
 from dbus.mainloop.glib import DBusGMainLoop
-from gi.repository import GLib
+from gi.repository import GdkPixbuf, GLib
 
 WATCHER = "org.kde.StatusNotifierWatcher"
 PROPERTIES = "org.freedesktop.DBus.Properties"
@@ -54,12 +56,12 @@ def wait_for(read, description, timeout=45):
 
 
 def windows():
-    lines = subprocess.check_output(["wmctrl", "-lGx"], text=True).splitlines()
+    clients = subprocess.check_output(["xprop", "-root", "_NET_CLIENT_LIST"], text=True)
     matches = []
-    for line in lines:
-        wid, _, _, _, width, _, wm_class, *_ = line.split()
-        if wm_class.partition(".")[0] == "my-ai-assistant":
-            matches.append((wid, int(width)))
+    for wid in re.findall(r"0x[0-9a-fA-F]+", clients):
+        props = subprocess.run(["xprop", "-id", wid, "WM_CLASS"], capture_output=True, text=True)
+        if '"my-ai-assistant",' in props.stdout.lower():
+            matches.append((wid, geometry(wid)[2]))
     return matches
 
 
@@ -73,6 +75,13 @@ def close(process):
             process.wait()
 
 
+def app_items(bus, watcher, pid):
+    daemon = dbus.Interface(bus.get_object("org.freedesktop.DBus", "/org/freedesktop/DBus"),
+                            "org.freedesktop.DBus")
+    items = watcher.Get(WATCHER, "RegisteredStatusNotifierItems")
+    return [item for item in items if daemon.GetConnectionUnixProcessID(item.split("/", 1)[0]) == pid]
+
+
 def test(binary):
     bus = dbus.SessionBus()
     host = subprocess.Popen([sys.executable, str(Path(__file__)), "--watcher"])
@@ -81,10 +90,18 @@ def test(binary):
         wait_for(lambda: bus.name_has_owner(WATCHER), "tray host did not start")
         watcher = dbus.Interface(bus.get_object(WATCHER, WATCHER_PATH), PROPERTIES)
         app = subprocess.Popen([binary, "--autostart"])
-        items = wait_for(lambda: watcher.Get(WATCHER, "RegisteredStatusNotifierItems"),
+        items = wait_for(lambda: app_items(bus, watcher, app.pid),
                          "the packaged app did not register its tray icon")
         service, path = items[0].split("/", 1)
         item = dbus.Interface(bus.get_object(service, "/" + path), PROPERTIES)
+        # AppIndicator re-encodes its icon. Its colors and alpha must match the launcher.
+        reference = Path(__file__).resolve().parents[1] / "src-tauri/icons/128x128@2x.png"
+        fallback = GdkPixbuf.Pixbuf.new_from_file(str(item.Get("org.kde.StatusNotifierItem", "IconName")))
+        expected = GdkPixbuf.Pixbuf.new_from_file(str(reference))
+        assert (fallback.get_width(), fallback.get_height(), fallback.get_has_alpha()) == (
+            expected.get_width(), expected.get_height(), True)
+        assert fallback.get_pixels() == expected.get_pixels(), "AppIndicator changed the icon colors"
+
         menu_path = item.Get("org.kde.StatusNotifierItem", "Menu")
         menu = dbus.Interface(bus.get_object(service, menu_path), "com.canonical.dbusmenu")
 
@@ -115,10 +132,174 @@ def test(binary):
         close(host)
 
 
+def geometry(wid):
+    output = subprocess.check_output(["xdotool", "getwindowgeometry", "--shell", wid], text=True)
+    props = dict(line.split("=", 1) for line in output.splitlines())
+    return tuple(int(props[key]) for key in ("X", "Y", "WIDTH", "HEIGHT"))
+
+
+def test_shell(binary):
+    service = "com.xilore.MyAiAssistant.Tray"
+    path = "/com/xilore/MyAiAssistant/Tray"
+    bus = dbus.SessionBus()
+    name = "org.gnome.Shell"
+    assert bus.request_name(name, dbus.bus.NAME_FLAG_DO_NOT_QUEUE) == dbus.bus.REQUEST_NAME_REPLY_PRIMARY_OWNER
+    host = None
+    app = subprocess.Popen([binary, "--autostart"], env=dict(os.environ, XDG_CURRENT_DESKTOP="ubuntu:GNOME"))
+    try:
+        wait_for(lambda: bus.name_has_owner(service), "GNOME tray service missing")
+        tray = dbus.Interface(bus.get_object(service, path), service)
+        assert tuple(tray.GetLabels())[1:] == ("Account panel", "Show main window", "Quit")
+        tray.SetAttached(True)
+        time.sleep(2.2)
+        assert not windows(), "silent autostart showed a window despite a Shell button"
+        tray.Activate("click")
+        wait_for(lambda: any(width < 600 for _, width in windows()), "single click did not open the panel")
+        tray.Activate("click")
+        wait_for(lambda: not windows(), "second click did not close the panel")
+        host = subprocess.Popen([sys.executable, str(Path(__file__)), "--watcher"])
+        wait_for(lambda: bus.name_has_owner(WATCHER), "fallback host did not start")
+        watcher = dbus.Interface(bus.get_object(WATCHER, WATCHER_PATH), PROPERTIES)
+        assert not app_items(bus, watcher, app.pid), "duplicate tray icon"
+        tray.SetAttached(False)
+        wait_for(lambda: app_items(bus, watcher, app.pid), "disabling the extension lost the fallback")
+        assert not windows(), "another tray host is still available"
+        tray.SetAttached(True)
+        close(host)
+        time.sleep(.4)
+        assert not windows(), "closing the fallback also removed the Shell entry"
+        bus.release_name(name)
+        wait_for(windows, "losing the last tray host stranded the application")
+    finally:
+        close(app)
+        close(host)
+
+
+def test_xembed(binary, hidpi=False):
+    def xdo(*args):
+        subprocess.run(["xdotool", *args], check=True)
+
+    def host_window():
+        found = subprocess.run(["xdotool", "search", "--onlyvisible", "--class", "^stalonetray$"],
+                               capture_output=True, text=True)
+        return found.stdout.splitlines()[0] if found.stdout.strip() else None
+
+    def window(panel):
+        return next((wid for wid, width in windows() if (width < 600 * scale) == panel), None)
+
+    def start_host():
+        options = ["--icon-size", "16", "--kludges", "force_icons_size"] if hidpi else ["--icon-size", "32"]
+        return subprocess.Popen(["stalonetray", "--xsync", "-c", "/dev/null", "--geometry",
+                                 "1x1-0+0", "--window-type", "dock", *options])
+
+    scale = 2 if hidpi else 1
+    host = start_host()
+    watcher_process = None
+    app = None
+    try:
+        tray = wait_for(host_window, "XEmbed host did not start")
+        app = subprocess.Popen([binary, "--autostart"], env=dict(os.environ, GDK_SCALE=str(scale)))
+
+        def embedded():
+            tree = subprocess.check_output(["xwininfo", "-tree", "-id", tray], text=True)
+            match = re.search(r'(0x[0-9a-fA-F]+) .*?\("my-ai-assistant" ', tree)
+            return match.group(1) if match else None
+
+        icon = wait_for(embedded, "the packaged icon was not docked in stalonetray")
+        # Allow both the embed handshake and frontend first paint to finish.
+        time.sleep(1.5)
+        assert not windows(), "silent autostart showed a window with an embedded icon"
+
+        def click(button="1", repeat="1"):
+            _, _, width, height = geometry(icon)
+            xdo("mousemove", "--window", icon, str(width // 2), str(height // 2),
+                "click", "--repeat", repeat, "--delay", "65", button)
+
+        if hidpi:
+            click()
+            wait_for(lambda: window(True), "scaled XEmbed icon did not open the panel")
+            click()
+            wait_for(lambda: not window(True), "scaled XEmbed icon did not close the panel")
+            return
+
+        click()
+        panel = wait_for(lambda: window(True), "single left-click did not open the panel")
+        x, y, width, _ = geometry(panel)
+        tx, ty, tw, th = geometry(icon)
+        assert abs((x + width) - (tx + tw)) <= 4 and 0 <= y - (ty + th) <= 6, (
+            "panel was not anchored below the tray", geometry(panel), geometry(tray))
+        click()
+        wait_for(lambda: not window(True), "second single click did not hide the panel")
+        time.sleep(0.5)
+        assert not window(True), "focus loss reopened the panel"
+
+        click(repeat="2")
+        main = wait_for(lambda: window(False), "double-click did not open the main window")
+        assert not window(True), "double-click also showed the panel"
+        time.sleep(0.5)
+        click()
+        panel = wait_for(lambda: window(True), "panel could not be reopened")
+        wait_for(lambda: int(subprocess.check_output(["xdotool", "getactivewindow"]))
+                 == int(panel, 16), "panel did not receive focus")
+        xdo("mousemove", "--window", main, "50", "80", "click", "1")
+        wait_for(lambda: not window(True), "panel did not hide on focus loss")
+        subprocess.run(["wmctrl", "-ic", main], check=True)
+        wait_for(lambda: not windows(), "close did not hide the main window")
+
+        click("3")
+
+        def popup_window():
+            visible = subprocess.run(["xdotool", "search", "--onlyvisible", "--classname",
+                                      "^my-ai-assistant$"], capture_output=True, text=True)
+            for wid in visible.stdout.splitlines():
+                props = subprocess.check_output(["xprop", "-id", wid, "_NET_WM_WINDOW_TYPE"], text=True)
+                if "_MENU" in props:
+                    return wid
+            return None
+
+        popup = wait_for(popup_window, "right-click did not display the native menu")
+        _, _, menu_width, menu_height = geometry(popup)
+        # Show main window is the middle of three translated menu entries.
+        xdo("mousemove", "--window", popup, str(menu_width // 2), str(menu_height // 2), "click", "1")
+        main = wait_for(lambda: window(False), "right-click menu did not open the main window")
+        subprocess.run(["wmctrl", "-ic", main], check=True)
+        wait_for(lambda: not windows(), "main window did not return to the tray")
+
+        bus = dbus.SessionBus()
+        watcher_process = subprocess.Popen([sys.executable, str(Path(__file__)), "--watcher"])
+        wait_for(lambda: bus.name_has_owner(WATCHER), "fallback host did not start")
+        watcher = dbus.Interface(bus.get_object(WATCHER, WATCHER_PATH), PROPERTIES)
+        assert not app_items(bus, watcher, app.pid), "duplicate tray icon"
+        close(host)
+        wait_for(lambda: app_items(bus, watcher, app.pid),
+                 "fallback icon did not register after losing XEmbed")
+        assert not windows(), "losing XEmbed showed the main window despite a working fallback"
+        close(watcher_process)
+        main = wait_for(lambda: window(False), "losing the fallback host stranded the app")
+
+        host = start_host()
+        tray = wait_for(host_window, "XEmbed host did not restart")
+        wait_for(embedded, "the icon did not re-embed when its host returned")
+        subprocess.run(["wmctrl", "-ic", main], check=True)
+        wait_for(lambda: not windows(), "the app did not hide after re-embedding")
+        close(host)
+        main = wait_for(lambda: window(False), "losing the last tray host stranded the app")
+        subprocess.run(["wmctrl", "-ic", main], check=True)
+        assert app.wait(timeout=10) == 0
+    finally:
+        close(app)
+        close(host)
+        close(watcher_process)
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "--watcher":
         DBusGMainLoop(set_as_default=True)
         watcher = Watcher(dbus.SessionBus())
         GLib.MainLoop().run()
+    elif sys.argv[2:] == ["shell"]:
+        test_shell(sys.argv[1])
+    elif sys.argv[2:] in (["xembed"], ["xembed-hidpi"]):
+        test_xembed(sys.argv[1], hidpi=sys.argv[2] == "xembed-hidpi")
     else:
         test(sys.argv[1])

@@ -1,0 +1,7 @@
+{
+  "uuid": "ai-assistant-tray@xilore.com",
+  "name": "AI Assistant Tray",
+  "description": "Open the AI Assistant account panel from the top bar.",
+  "shell-version": ["50"],
+  "version": 1
+}

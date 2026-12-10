@@ -1,10 +1,16 @@
+#[cfg(target_os = "linux")]
+pub(crate) mod linux;
+
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 use tauri::{
     menu::{Menu, MenuItem},
-    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    tray::TrayIconBuilder,
     AppHandle, Emitter, Manager,
 };
+
+#[cfg(not(target_os = "linux"))]
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
 
 use crate::main_window;
 use crate::ui_language::{self, Language};
@@ -23,6 +29,8 @@ pub fn update_language(app: &AppHandle, language: &Language) {
         let _ = items.show.set_text(language.text("tray.showMain"));
         let _ = items.quit.set_text(language.text("tray.quit"));
     }
+    #[cfg(target_os = "linux")]
+    linux::update_title(language.text("app.title"));
     if let Some(tray) = app.tray_by_id("main-tray") {
         let _ = tray.set_tooltip(Some(language.text("app.title")));
     }
@@ -63,19 +71,9 @@ fn bump_seq() -> i64 {
     CLICK_SEQ.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-/// 切换托盘账户面板：在托盘点击位置上方弹出，再次点击（或失焦）关闭。
-fn toggle_panel(app: &AppHandle, x: f64, y: f64) {
-    if crate::operations::storage_required() { hide_panel_and_show_main(app); return; }
-    let Some(win) = app.get_webview_window("tray") else {
-        return;
-    };
-    if win.is_visible().unwrap_or(false) {
-        let _ = win.hide();
-        return;
-    }
-    if now_ms() - PANEL_HIDDEN_AT.load(Ordering::Relaxed) < 300 {
-        return;
-    }
+#[cfg(not(target_os = "linux"))]
+fn show_panel_at_click(app: &AppHandle, x: f64, y: f64) {
+    let Some(win) = app.get_webview_window("tray") else { return };
     let size = win
         .outer_size()
         .unwrap_or_else(|_| tauri::PhysicalSize::new(480, 600));
@@ -102,7 +100,7 @@ fn open_main_from_tray(app: &AppHandle) {
 }
 
 /// 左键抬起：短间隔内的第二次点击视为双击；否则延迟后再切换面板。
-fn on_left_click(app: AppHandle, x: f64, y: f64) {
+fn on_left_click(app: AppHandle, show: impl FnOnce(&AppHandle) + Send + 'static) {
     let now = now_ms();
     if now - LAST_DOUBLE_AT.load(Ordering::Relaxed) < DOUBLE_CLICK_LEFTOVER_MS {
         return;
@@ -113,13 +111,25 @@ fn on_left_click(app: AppHandle, x: f64, y: f64) {
         return;
     }
     LAST_CLICK_AT.store(now, Ordering::Relaxed);
+    // Capture the user's intent before the double-click timer. Focus loss may hide the
+    // panel either just before the icon event or while the timer is still pending.
+    let hidden_at_click = PANEL_HIDDEN_AT.load(Ordering::Relaxed);
+    let close = now - hidden_at_click < 300
+        || app.get_webview_window("tray").is_some_and(|w| w.is_visible().unwrap_or(false));
     let seq = bump_seq();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_millis(SINGLE_CLICK_DELAY_MS)).await;
-        if CLICK_SEQ.load(Ordering::Relaxed) != seq {
-            return;
-        }
-        toggle_panel(&app, x, y);
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if CLICK_SEQ.load(Ordering::Relaxed) != seq { return; }
+            if crate::operations::storage_required() {
+                hide_panel_and_show_main(&handle);
+            } else if close {
+                if let Some(panel) = handle.get_webview_window("tray") { let _ = panel.hide(); }
+            } else if PANEL_HIDDEN_AT.load(Ordering::Relaxed) == hidden_at_click {
+                show(&handle);
+            }
+        });
     });
 }
 
@@ -153,86 +163,70 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
     #[cfg(not(target_os = "linux"))]
     let menu = Menu::with_items(app, &[&show, &quit])?;
 
-    let mut builder = TrayIconBuilder::with_id("main-tray")
-        .menu(&menu)
-        .show_menu_on_left_click(cfg!(target_os = "linux"))
-        .tooltip(language.text("app.title"))
-        .on_menu_event(|app, event| match event.id.as_ref() {
-            #[cfg(target_os = "linux")]
-            "panel" => {
-                if crate::operations::storage_required() { hide_panel_and_show_main(app); return; }
-                if let Some(panel) = app.get_webview_window("tray") {
-                    // Wayland positions the window itself; there are no tray click coordinates.
-                    let _ = panel.center();
-                    let _ = panel.show();
-                    let _ = panel.set_focus();
-                }
-            }
-            "show" => main_window::show(app),
-            "quit" if !crate::operations::paused() => app.exit(0),
-            _ => {}
-        })
-        .on_tray_icon_event(|tray, event| match event {
-            TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                position,
-                ..
-            } => on_left_click(tray.app_handle().clone(), position.x, position.y),
-            TrayIconEvent::DoubleClick {
-                button: MouseButton::Left,
-                ..
-            } => open_main_from_tray(tray.app_handle()),
-            _ => {}
-        });
-    if let Some(icon) = app.default_window_icon() {
-        builder = builder.icon(icon.clone());
-    }
-    builder.build(app)?;
+    app.on_menu_event(|app, event| menu_action(app, event.id.as_ref()));
     app.manage(MenuLabels {
         #[cfg(target_os = "linux")]
         panel,
         show, quit,
     });
+    #[cfg(target_os = "linux")]
+    return linux::setup(app, menu);
+    #[cfg(not(target_os = "linux"))]
+    build_indicator(app, &menu)
+}
+
+fn menu_action(app: &AppHandle, id: &str) {
+    match id {
+        #[cfg(target_os = "linux")]
+        "panel" if crate::operations::storage_required() => hide_panel_and_show_main(app),
+        #[cfg(target_os = "linux")]
+        "panel" => linux::show_panel(app),
+        "show" => main_window::show(app),
+        "quit" if !crate::operations::paused() => app.exit(0),
+        _ => {}
+    }
+}
+
+fn build_indicator(app: &AppHandle, menu: &Menu<tauri::Wry>) -> tauri::Result<()> {
+    let mut builder = TrayIconBuilder::with_id("main-tray")
+        .menu(menu)
+        .show_menu_on_left_click(cfg!(target_os = "linux"))
+        .tooltip(ui_language::current().text("app.title"));
+    #[cfg(not(target_os = "linux"))]
+    {
+        builder = builder.on_tray_icon_event(|tray, event| match event {
+            TrayIconEvent::Click {
+                button: MouseButton::Left, button_state: MouseButtonState::Up, position, ..
+            } => on_left_click(tray.app_handle().clone(), move |app| {
+                show_panel_at_click(app, position.x, position.y);
+            }),
+            TrayIconEvent::DoubleClick { button: MouseButton::Left, .. } => {
+                open_main_from_tray(tray.app_handle());
+            }
+            _ => {}
+        });
+    }
+    #[cfg(target_os = "linux")]
+    {
+        builder = builder.icon(linux::TRAY_IMAGE);
+    }
+    #[cfg(not(target_os = "linux"))]
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+    builder.build(app)?;
     Ok(())
 }
 
-/// A successfully created AppIndicator may still have no desktop host (stock GNOME).
 pub fn available(_app: &AppHandle) -> bool {
     #[cfg(target_os = "linux")]
-    {
-        use gio::prelude::*;
-        if _app.tray_by_id("main-tray").is_none() { return false; }
-        let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else {
-            return false;
-        };
-        let watcher = "org.kde.StatusNotifierWatcher";
-        return bus.call_sync(Some(watcher), "/StatusNotifierWatcher",
-            "org.freedesktop.DBus.Properties", "Get",
-            Some(&(watcher, "IsStatusNotifierHostRegistered").to_variant()), None,
-            gio::DBusCallFlags::NO_AUTO_START, 600, gio::Cancellable::NONE)
-            .ok().and_then(|v| v.get::<(gio::glib::Variant,)>())
-            .and_then(|(value,)| value.get::<bool>()).unwrap_or(false);
-    }
+    return linux::available(_app);
     #[cfg(not(target_os = "linux"))]
     true
 }
 
-#[cfg(target_os = "linux")]
-pub fn watch_host(app: &AppHandle) {
-    let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else { return };
-    let watcher = "org.kde.StatusNotifierWatcher";
-    let show_if_hidden = |app: &AppHandle| {
-        if app.get_webview_window(main_window::LABEL).is_some_and(|w| w.is_visible().ok() == Some(false)) {
-            main_window::show(app);
-        }
-    };
-    let handle = app.clone();
-    gio::bus_watch_name_on_connection(&bus, watcher, gio::BusNameWatcherFlags::NONE, |_, _, _| {},
-        move |_, _| show_if_hidden(&handle));
-    let handle = app.clone();
-    bus.signal_subscribe(Some(watcher), Some(watcher), Some("StatusNotifierHostUnregistered"),
-        Some("/StatusNotifierWatcher"), None, gio::DBusSignalFlags::NONE, move |_, _, _, _, _, _| {
-            if !available(&handle) { show_if_hidden(&handle); }
-        });
+pub fn can_start_hidden(app: &AppHandle) -> bool {
+    #[cfg(target_os = "linux")]
+    if linux::awaiting_host(app) { return true; }
+    available(app)
 }

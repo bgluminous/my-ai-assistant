@@ -134,9 +134,21 @@ OpenCode V2 uses its own CLI to authorize the selected workspace.
 
 ## System Tray
 
-On Linux, choose **Account panel**, **Show main window**, or **Quit** from the tray menu.
-When the desktop has no tray host, silent autostart shows the main window and closing it exits.
-On Windows and macOS, click the tray icon to check quotas, switch accounts, or see today's usage.
+Click the tray icon to check quotas, switch accounts, or see today's usage.
+The deb and RPM packages include **AI Assistant Tray** for GNOME 50 (Ubuntu 26.04).
+Each user who wants direct left-click access enables it once in **Extensions**.
+If it is missing from the list just after installation, enable it after your next sign-in.
+Until then, choose **Account panel** from the top bar menu. On systems using only the AppImage,
+install the extension separately for direct left-click access on GNOME.
+The extension displays the application's original full-color icon
+with a transparent background and opens GNOME's native menu on right-click.
+Click to open the account panel beside the icon, click again or outside to dismiss it,
+or double-click to open the main window. The panel uses
+the icon's monitor and display scale. X11 desktops with an XEmbed tray also support direct clicks.
+On Wayland with a registered StatusNotifier host, GTK keeps its normal display backend.
+The application honors an explicit `GDK_BACKEND` setting.
+On desktops with only AppIndicator, choose **Account panel**, **Show main window**, or **Quit**
+from the tray menu. Without a tray host, silent autostart shows the main window. Close it to exit.
 Use the header to switch between **Overview** and **Accounts** or choose a day. The overview shows
 total tokens and equivalent cost, followed by hourly usage and breakdowns by model and source.
 The model table lists the five leading models by each metric and groups the rest under **Other**.
@@ -144,7 +156,8 @@ The **Speed** column shows the day's OpenCode workspace output speed, plus estim
 and reply text speeds from Codex across all devices. Hover for sample counts. Models with only
 timing samples also appear.
 Use the footer to refresh or open the main window. During a sync, the action and counts take the
-place of the update time. Hover for details. Double-click the tray icon to open the main window.
+place of the update time. Hover for details. Windows and macOS also support double-click to open
+the main window.
 Closing the main window leaves scheduled refresh running.
 Choose **Quit** from the tray menu to exit.
 

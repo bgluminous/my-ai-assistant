@@ -3,10 +3,18 @@
     "targets": ["appimage", "deb", "rpm"],
     "linux": {
       "deb": {
-        "depends": ["libssl3", "xdg-utils", "pkexec | policykit-1"]
+        "depends": ["libssl3", "xdg-utils", "pkexec | policykit-1"],
+        "files": {
+          "/usr/share/gnome-shell/extensions/ai-assistant-tray@xilore.com": "gnome-shell/ai-assistant-tray@xilore.com",
+          "/usr/share/gnome-shell/extensions/ai-assistant-tray@xilore.com/tray.png": "icons/128x128@2x.png"
+        }
       },
       "rpm": {
-        "depends": ["openssl-libs", "xdg-utils", "polkit"]
+        "depends": ["openssl-libs", "xdg-utils", "polkit"],
+        "files": {
+          "/usr/share/gnome-shell/extensions/ai-assistant-tray@xilore.com": "gnome-shell/ai-assistant-tray@xilore.com",
+          "/usr/share/gnome-shell/extensions/ai-assistant-tray@xilore.com/tray.png": "icons/128x128@2x.png"
+        }
       }
     }
   }

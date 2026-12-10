@@ -60,6 +60,8 @@ fn app_info() -> AppInfo {
 }
 
 pub fn run() {
+    #[cfg(target_os = "linux")]
+    tray::linux::prefer_xembed_display();
     // 是否由开机自启动拉起（注册自启动项时写入 --autostart 参数）
     let autostart_launch = launch::launched_by_autostart();
     // 指向独立数据目录时跳过单实例：否则会唤出已在跑的默认实例，改不到隔离数据。
@@ -128,10 +130,8 @@ pub fn run() {
             #[cfg(not(target_os = "linux"))]
             tray::setup(app.handle())?;
             let silent = autostart_launch && settings::read(|s| s.autostart_silent).unwrap_or(false)
-                && tray::available(app.handle());
+                && tray::can_start_hidden(app.handle());
             launch::set_silent_launch(silent);
-            #[cfg(target_os = "linux")]
-            tray::watch_host(app.handle());
             // 本机 Codex 客户端改写 auth.json 后，把同账号账户的凭据副本跟上（每分钟看一次修改时间）
             app_update::start(app.handle().clone());
             codex_local::start_local_sync(app.handle().clone());

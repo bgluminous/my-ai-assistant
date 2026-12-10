@@ -15,15 +15,24 @@ trap 'exit 1' HUP INT TERM
 smoke_home="$work/home"
 export XDG_CONFIG_HOME="$work/config" XDG_DATA_HOME="$work/data"
 export XDG_CACHE_HOME="$work/cache" XDG_STATE_HOME="$work/state" MYAI_ASSISTANT_HOME="$work/assistant"
-export GDK_BACKEND=x11
+export GDK_BACKEND=x11 XDG_SESSION_TYPE=x11 XDG_CURRENT_DESKTOP=Openbox
+unset WAYLAND_DISPLAY
 mkdir -p "$smoke_home" "$XDG_CONFIG_HOME" "$MYAI_ASSISTANT_HOME"
 printf '%s\n' '{"accounts":[],"uiLanguage":"en","appUpdate":{"enabled":false},"autostartSilent":true}' > "$MYAI_ASSISTANT_HOME/settings.json"
 openbox >"$work/wm.log" 2>&1 &
 wm_pid=$!
-if [ "${2:-}" = tray ]; then
-    env HOME="$smoke_home" /usr/bin/python3 "$(dirname "$0")/test-linux-tray.py" "$binary"
-    exit $?
-fi
+# The host must dock into a window already managed by Openbox.
+for i in $(seq 1 50); do
+    if wmctrl -m >/dev/null 2>&1; then break; fi
+    sleep .1
+done
+wmctrl -m >/dev/null
+case "${2:-}" in
+    tray|xembed|xembed-hidpi|shell)
+        env HOME="$smoke_home" /usr/bin/python3 "$(dirname "$0")/test-linux-tray.py" "$binary" "$2"
+        exit $?
+        ;;
+esac
 env HOME="$smoke_home" "$binary" --autostart >"$work/app.log" 2>&1 &
 app_pid=$!
 # The application class is stable across locales. A window can disappear while
