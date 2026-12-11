@@ -8,7 +8,7 @@ import { i18nFixture } from "./i18n-fixture.mjs";
 import { parseHTML } from "linkedom";
 
 const sources = Object.fromEntries(await Promise.all(
-  ["usage", "usage_data", "account_format", "shared"].map(async name =>
+  ["usage", "usage_data", "usage_range_picker", "account_format", "shared"].map(async name =>
     [name, await readFile(new URL(`../src/${name}.js`, import.meta.url), "utf8")])
 ));
 const html = await readFile(new URL("../src/index.html", import.meta.url), "utf8");
@@ -33,10 +33,7 @@ async function fixture(initialAccounts = [], { charts = false, devices = [] } = 
     assert.ok(node, `Unknown element ${selector}`);
     return node;
   };
-  for (const select of document.querySelectorAll("#usage-range-custom select")) {
-    Object.defineProperty(select, "value", { writable: true, value: "" });
-  }
-  for (const field of document.querySelectorAll("#usage-range-custom input, #usage-range-custom select")) {
+  for (const field of document.querySelectorAll("#usage-range-custom input")) {
     field.setCustomValidity = message => { field.validationMessage = message; };
     field.reportValidity = () => !field.validationMessage;
   }
@@ -79,11 +76,10 @@ async function fixture(initialAccounts = [], { charts = false, devices = [] } = 
     escapeHtml: String, kindLabel: String, iconAction: () => document.createElement("button"),
     resetError: String, chartAnimMs: () => 0,
   };
-  const context = vm.createContext({ console, document, hooks, Chart, Date, Element: dom.Element, CustomEvent: dom.CustomEvent,
+  const context = vm.createContext({ console, document, hooks, Chart, Date, Element: dom.Element, Event: dom.Event, CustomEvent: dom.CustomEvent,
     getComputedStyle: () => ({ getPropertyValue: () => hooks.theme }),
     requestAnimationFrame: callback => { const id = ++frameId; frames.set(id, callback); return id; },
     cancelAnimationFrame: id => frames.delete(id),
-    Option: function (text, value) { const node = document.createElement("option"); node.textContent = text; node.value = value; return node; },
     setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {},
     window: {
       addEventListener: (type, fn) => { const handlers = events.get(type) || []; handlers.push(fn); events.set(type, handlers); },
@@ -139,7 +135,7 @@ async function fixture(initialAccounts = [], { charts = false, devices = [] } = 
         : name === "syncError" ? String : hooks.noop);
     }, { context }));
   }
-  for (const name of ["usage_data", "account_format"]) {
+  for (const name of ["usage_data", "account_format", "usage_range_picker"]) {
     const module = new vm.SourceTextModule(sources[name], { context });
     await module.link(path => modules.get(path));
     await module.evaluate();
@@ -486,10 +482,9 @@ async function customHourControls() {
   return f;
 }
 
-function applyHours(f, day, start, end) {
-  f.el("#usage-range-start").value = f.el("#usage-range-end").value = day;
-  f.el("#usage-start-hour").value = String(start);
-  f.el("#usage-end-hour").value = String(end);
+function applyHours(f, start, end) {
+  f.el("#usage-range-start").value = start;
+  f.el("#usage-range-end").value = end;
   f.el("#usage-range-apply").click();
 }
 
@@ -502,104 +497,241 @@ function useTimeZone(t, zone) {
   });
 }
 
-test("today's custom 24:00 endpoint survives refresh and paging", async t => {
-  const day = "2025-06-14";
-  t.mock.timers.enable({ apis: ["Date"], now: Date.parse(day + "T10:16") });
+test("a full day ends at next midnight and refresh preserves an unsubmitted edit", async t => {
+  const start = "2025-06-14T00:00", until = "2025-06-15T00:00";
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2025-06-14T10:16") });
   const f = await customHourControls();
-  applyHours(f, day, 0, 24);
+  applyHours(f, start, until);
   await tick();
   const lastQuery = () => f.calls.findLast(call => call.cmd === "cursor_usage_fetch").args;
   assert.equal(lastQuery().end, Date.now());
-  assert.equal(f.el("#usage-end-hour").value, "24");
-  t.mock.timers.setTime(Date.parse(day + "T12:30"));
+  assert.equal(lastQuery().start, Date.parse(start));
+  assert.equal(f.el("#usage-range-end").value, until);
+  f.el("#usage-range-start").value = "2025-06-14T09:00";
+  t.mock.timers.setTime(Date.parse("2025-06-14T12:30"));
   await f.api.refreshUsage();
   assert.equal(lastQuery().end, Date.now());
-  f.el("#usage-range-prev").click();
-  f.el("#usage-range-next").click();
-  assert.equal(f.el("#usage-range-start").value, day);
-  assert.equal(f.el("#usage-end-hour").value, "24");
+  assert.equal(lastQuery().start, Date.parse(start));
+  assert.equal(f.el("#usage-range-start").value, "2025-06-14T09:00");
   t.mock.timers.setTime(Date.parse("2025-06-15T01:30"));
   await f.api.refreshUsage();
-  assert.equal(lastQuery().end, Date.parse(day + "T24:00") - 1);
+  assert.equal(lastQuery().end, Date.parse(until) - 1);
 });
 
-test("manually entered future dates are rejected at either endpoint", async t => {
+test("custom inputs validate whole hours, missing values and both future bounds", async t => {
   const today = "2025-06-14";
   const tomorrow = "2025-06-15";
   t.mock.timers.enable({ apis: ["Date"], now: Date.parse(today + "T10:16") });
   const f = await customHourControls();
-  f.el("#usage-start-hour").value = "0";
-  f.el("#usage-end-hour").value = "24";
-  for (const [start, end, invalid] of [
-    [today, tomorrow, "#usage-range-end"],
-    [tomorrow, today, "#usage-range-start"],
+  assert.equal(f.el("#usage-range-start").max, today + "T23:00");
+  assert.equal(f.el("#usage-range-end").max, tomorrow + "T00:00");
+  for (const [start, end, invalid, message] of [
+    ["", today + "T09:00", "#usage-range-start", /日期与时间/],
+    [today + "T09:00", "", "#usage-range-end", /日期与时间/],
+    [today + "T09:30", today + "T10:00", "#usage-range-start", /请选择整点/],
+    [today + "T09:00", today + "T10:15", "#usage-range-end", /请选择整点/],
+    [today + "T00:00", tomorrow + "T01:00", "#usage-range-end", /明天 00:00/],
+    [tomorrow + "T00:00", today + "T00:00", "#usage-range-start", /不能晚于今天/],
+    [today + "T09:00", today + "T09:00", "#usage-range-end", /相同/],
+    [today + "T12:00", today + "T13:00", "#usage-range-start", /已经开始/],
   ]) {
-    f.el("#usage-range-start").value = start;
-    f.el("#usage-range-end").value = end;
-    f.el("#usage-range-apply").click();
+    applyHours(f, start, end);
     await tick();
     assert.equal(f.el(invalid).getAttribute("aria-invalid"), "true");
-    assert.match(f.el(invalid).validationMessage, /不能晚于今天/);
+    assert.match(f.el(invalid).validationMessage, message);
     assert.equal(f.calls.length, 0);
   }
-  applyHours(f, today, 0, 24);
+  applyHours(f, today + "T00:00", tomorrow + "T00:00");
   await tick();
   const query = f.calls.findLast(call => call.cmd === "cursor_usage_fetch").args;
   assert.equal(query.end, Date.now());
-  assert.equal(f.el("#usage-end-hour").value, "24");
+  assert.equal(f.el("#usage-range-end").value, tomorrow + "T00:00");
   assert.equal(f.el("#usage-range-start").hasAttribute("aria-invalid"), false);
   assert.equal(f.el("#usage-range-end").hasAttribute("aria-invalid"), false);
 });
 
-test("paging across New York's repeated hour restores the selected interval", async t => {
+test("Enter applies a reversed range, and returning to Custom restores the last query", async () => {
+  const f = await customHourControls();
+  const start = f.el("#usage-range-start"), end = f.el("#usage-range-end");
+  const nav = f.el("#usage-range-nav"), custom = f.el("#usage-range-custom");
+  const from = "2025-02-06T22:00", until = "2025-02-07T00:00";
+  assert.equal(custom.hidden, false);
+  assert.equal(nav.hidden, true);
+  for (const field of [start, end]) {
+    assert.equal(field.getAttribute("type"), "datetime-local");
+    assert.equal(field.getAttribute("step"), "3600");
+  }
+  start.value = until;
+  end.value = from;
+  const Event = end.ownerDocument.defaultView.Event;
+  end.dispatchEvent(new Event("input", { bubbles: true }));
+  assert.equal(f.calls.length, 0);
+  end.dispatchEvent(Object.assign(new Event("keydown", { bubbles: true }), { key: "Enter" }));
+  await tick();
+  const query = f.calls.findLast(call => call.cmd === "cursor_usage_fetch").args;
+  assert.equal(query.start, Date.parse(from));
+  assert.equal(query.end + 1, Date.parse(until));
+  assert.equal(start.value, from);
+  assert.equal(end.value, until);
+  f.el("#usage-raw").click();
+  assert.match(f.hooks.rawBill.rangeText(), /2月7日 00:00/);
+
+  end.value = "2025-02-07T06:00";
+  for (const mode of ["day", "week", "month", "all"]) {
+    f.el(`[data-period="${mode}"]`).click();
+    assert.equal(custom.hidden, true);
+    assert.equal(nav.hidden, mode === "all");
+    if (mode !== "all") {
+      const label = f.el("#usage-range-label").textContent;
+      f.el("#usage-range-prev").click();
+      assert.notEqual(f.el("#usage-range-label").textContent, label);
+      f.el("#usage-range-next").click();
+      assert.equal(f.el("#usage-range-label").textContent, label);
+    }
+  }
+  f.el('[data-period="custom"]').click();
+  assert.equal(custom.hidden, false);
+  assert.equal(nav.hidden, true);
+  assert.equal(start.value, from);
+  assert.equal(end.value, until);
+  await tick();
+});
+
+test("the calendar and hour grid edit drafts and restrict the last selectable day", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2025-06-14T10:16") });
+  const f = await customHourControls();
+  const start = f.el("#usage-range-start"), end = f.el("#usage-range-end");
+  const picker = f.el("#usage-range-picker");
+  start.nextElementSibling.click();
+  assert.equal(picker.hidden, false);
+  assert.equal(picker.querySelectorAll("[data-hour]").length, 24);
+  assert.equal(picker.querySelector('[data-day="2025-06-15"]').disabled, true);
+  picker.querySelector('[data-day="2025-06-14"]').click();
+  assert.equal(picker.querySelector('[data-hour="11"]').disabled, true);
+  picker.querySelector('[data-hour="9"]').click();
+  assert.equal(start.value, "2025-06-14T09:00");
+  assert.equal(picker.hidden, true);
+  end.nextElementSibling.click();
+  picker.querySelector('[data-day="2025-06-15"]').click();
+  assert.deepEqual([...picker.querySelectorAll("[data-hour]")].filter(b => !b.disabled).map(b => b.dataset.hour), ["0"]);
+  picker.querySelector('[data-hour="0"]').click();
+  assert.equal(end.value, "2025-06-15T00:00");
+  assert.equal(f.calls.length, 0);
+  f.el("#usage-range-apply").click();
+  await tick();
+  const query = f.calls.findLast(call => call.cmd === "cursor_usage_fetch").args;
+  assert.equal(query.start, Date.parse(start.value));
+  assert.equal(query.end, Date.now());
+});
+
+test("keyboard month navigation keeps the edit until a day is chosen, Escape closes the picker", async () => {
+  const f = await customHourControls();
+  const start = f.el("#usage-range-start"), trigger = start.nextElementSibling, picker = f.el("#usage-range-picker");
+  const key = (target, key, options = {}) => target.dispatchEvent(Object.assign(
+    new start.ownerDocument.defaultView.Event("keydown", { bubbles: true, cancelable: true }), { key, ...options }));
+  start.value = "2024-02-29T09:00";
+  key(start, "ArrowDown", { altKey: true });
+  assert.equal(trigger.getAttribute("aria-expanded"), "true");
+  const cursor = () => picker.querySelector('[data-day][tabindex="0"]');
+  assert.equal(cursor().dataset.day, "2024-02-29");
+  key(cursor(), "PageDown");
+  assert.equal(cursor().dataset.day, "2024-03-29");
+  key(cursor(), "Home");
+  assert.equal(cursor().dataset.day, "2024-03-25");
+  assert.equal(start.value, "2024-02-29T09:00");
+  key(cursor(), "Escape");
+  assert.equal(picker.hidden, true);
+  assert.equal(trigger.getAttribute("aria-expanded"), "false");
+  assert.equal(f.calls.length, 0);
+});
+
+test("Current hour reads the local clock on click and edits only the open endpoint", async t => {
+  useTimeZone(t, "Asia/Kathmandu");
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2025-06-13T23:59") });
+  const f = await customHourControls();
+  const start = f.el("#usage-range-start"), end = f.el("#usage-range-end");
+  const picker = f.el("#usage-range-picker"), now = picker.querySelector('[data-action="current-hour"]');
+  const originalEnd = end.value;
+  start.nextElementSibling.click();
+  t.mock.timers.setTime(Date.parse("2025-06-14T00:04"));
+  now.click();
+  assert.equal(start.value, "2025-06-14T00:00");
+  assert.equal(end.value, originalEnd);
+  assert.equal(picker.hidden, true);
+  end.nextElementSibling.click();
+  t.mock.timers.setTime(Date.parse("2025-06-14T16:37:59.700"));
+  now.click();
+  assert.equal(start.value, "2025-06-14T00:00");
+  assert.equal(end.value, "2025-06-14T16:00");
+  assert.equal(picker.hidden, true);
+  assert.equal(f.calls.length, 0);
+  f.el("#usage-range-apply").click();
+  await tick();
+  const query = f.calls.findLast(call => call.cmd === "cursor_usage_fetch").args;
+  assert.equal(query.start, Date.parse(start.value));
+  assert.equal(query.end + 1, Date.parse(end.value));
+});
+
+test("Current hour uses the preceding valid hour during a half-hour DST jump", async t => {
+  useTimeZone(t, "Australia/Lord_Howe");
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2025-10-05T02:45") });
+  const f = await customHourControls();
+  const start = f.el("#usage-range-start");
+  start.nextElementSibling.click();
+  f.el('[data-action="current-hour"]').click();
+  assert.equal(start.value, "2025-10-05T01:00");
+  assert.equal(f.calls.length, 0);
+});
+
+test("full-day presets fill both fields across a skipped midnight without issuing a query", async t => {
+  useTimeZone(t, "America/Sao_Paulo");
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2018-11-03T10:16") });
+  const f = await customHourControls();
+  const start = f.el("#usage-range-start"), end = f.el("#usage-range-end");
+  for (const [offset, from, until] of [
+    ["-1", "2018-11-02T00:00", "2018-11-03T00:00"],
+    ["0", "2018-11-03T00:00", "2018-11-04T01:00"],
+  ]) {
+    end.nextElementSibling.click();
+    f.el(`[data-day-offset="${offset}"]`).click();
+    assert.equal(start.value, from);
+    assert.equal(end.value, until);
+    assert.equal(f.el("#usage-range-picker").hidden, true);
+    assert.equal(f.calls.length, 0);
+  }
+  assert.equal(end.max, "2018-11-04T01:00");
+});
+
+test("the two occurrences of New York's repeated hour are both included", async t => {
   useTimeZone(t, "America/New_York");
   const f = await customHourControls();
-  applyHours(f, "2025-11-02", 2, 3);
-  await tick();
-  f.el("#usage-range-prev").click();
+  applyHours(f, "2025-11-02T01:00", "2025-11-02T02:00");
   await tick();
   const { start, end } = f.calls.findLast(call => call.cmd === "cursor_usage_fetch").args;
   assert.equal(start, Date.parse("2025-11-02T01:00-04:00"));
   assert.equal(end + 1, Date.parse("2025-11-02T02:00-05:00"));
-  f.el("#usage-range-next").click();
-  assert.equal(f.el("#usage-start-hour").value, "2");
-  assert.equal(f.el("#usage-end-hour").value, "3");
 });
 
-for (const [zone, day, previous] of [
-  ["Australia/Lord_Howe", "2025-10-05", "1"],
-  ["Antarctica/Troll", "2025-03-30", "0"],
+for (const [zone, day, from, elapsedMinutes] of [
+  ["Australia/Lord_Howe", "2025-10-05", "01:00", 90],
+  ["Antarctica/Troll", "2025-03-30", "00:00", 60],
 ]) {
-  test(`paging skips missing hour boundaries in ${zone}`, async t => {
+  test(`datetime inputs reject a missing local hour at either endpoint in ${zone}`, async t => {
     useTimeZone(t, zone);
     const f = await customHourControls();
-    applyHours(f, day, 3, 4);
-    f.el("#usage-range-prev").click();
-    assert.equal(f.el("#usage-start-hour").value, previous);
-    assert.equal(f.el("#usage-end-hour").value, "3");
-    f.el("#usage-range-next").click();
-    assert.equal(f.el("#usage-start-hour").value, "3");
-    assert.equal(f.el("#usage-end-hour").value, "4");
+    for (const [start, end, field] of [["02:00", "03:00", "#usage-range-start"], [from, "02:00", "#usage-range-end"]]) {
+      applyHours(f, day + "T" + start, day + "T" + end);
+      assert.equal(f.el(field).getAttribute("aria-invalid"), "true");
+      assert.match(f.el(field).validationMessage, /整点/);
+      assert.equal(f.calls.length, 0);
+    }
+    applyHours(f, day + "T" + from, day + "T03:00");
     await tick();
+    const { start, end } = f.calls.findLast(call => call.cmd === "cursor_usage_fetch").args;
+    assert.equal(end + 1 - start, elapsedMinutes * 60_000);
+    assert.equal(f.el("#usage-range-end").hasAttribute("aria-invalid"), false);
   });
 }
-
-test("Lord Howe's missing 02:00 is invalid at either end of a query", async t => {
-  useTimeZone(t, "Australia/Lord_Howe");
-  const f = await customHourControls();
-  for (const [start, end, field] of [[2, 3, "#usage-start-hour"], [1, 2, "#usage-end-hour"]]) {
-    applyHours(f, "2025-10-05", start, end);
-    await tick();
-    assert.equal(f.el(field).getAttribute("aria-invalid"), "true");
-    assert.match(f.el(field).validationMessage, /整点/);
-    assert.equal(f.calls.length, 0);
-  }
-  applyHours(f, "2025-10-05", 1, 3);
-  await tick();
-  const { start, end } = f.calls.findLast(call => call.cmd === "cursor_usage_fetch").args;
-  assert.equal(end + 1 - start, 90 * 60_000);
-  assert.equal(f.el("#usage-end-hour").hasAttribute("aria-invalid"), false);
-});
 
 test("custom hours reach each source with the same cutoff and crop the trend axis", async () => {
   const f = await fixture([account("cur", "cursor", "pro"), account("oc", "opencode", "go")], { charts: true });

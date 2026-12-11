@@ -86,8 +86,12 @@ coverage, authorization, and archive history, see the
 ## Usage Statistics
 
 Select one or more sources in **Usage**. Choose a day, week, month, all time, or a custom range.
-Custom ranges use local time. From 09:00 to 11:00, the chart includes the 09:00 and 10:00 hours.
-Choose 00:00 to 24:00 on the same date for a full day. The current hour includes usage so far.
+Choose **Custom**, set both local dates and times on the same row, then click **Run query** or
+press Enter. Both times fall on the hour. A range from 09:00 to 11:00 includes 09:00 and 10:00.
+Click a field to choose a date and hour, or type directly. Alt+Down opens the picker.
+The **Today** and **Yesterday** shortcuts fill in both endpoints for a full day.
+**Current hour** fills only the field you are editing. At 16:37, it enters 16:00 on today's date.
+For a full day, choose 00:00 on that day through 00:00 the next day. Today includes usage so far.
 Ranges up to 48 hours show hourly bars. Longer ranges show daily bars limited to the chosen hours
 on the first and last days.
 The charts break down tokens and costs by model, source, and token type.

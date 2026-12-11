@@ -1,4 +1,5 @@
 import { locale, translate } from "./i18n.js";
+import { firstLocalHour, hourLabel, localHourValue, parseLocalHour, initUsageRangePicker } from "./usage_range_picker.js";
 import {
   el,
   invoke,
@@ -79,7 +80,7 @@ import { syncError } from "./usage_sync.js";
 // - 单选一项：专属视图——单个 Cursor 账户（可生成快照）/ 本地 Codex 或 Claude 用量分析（带目录
 //   输入与重新扫描）/「已删除」（全部已删除账户合并）；
 // - 选中两项及以上：所选来源的合并视图，结构与全部总览相同（卡片 / 图表 / 明细 + 各来源账单表）。
-// 时间范围 = 周期（日 / 周 / 月 / 全部）+ 左右滑动一个周期，或自定义起止整点（按区间长度平移）。
+// 时间范围支持日 / 周 / 月翻页、全部用量，或自定义起止整点。
 // 默认「日」= 今天。完整自然日与托盘共用缓存，自定义的部分日期按起止时刻单独缓存。
 // 不超过 48 小时的区间按小时柱图（后端按区间内日期给出 hourly），
 // 其余按日柱图，周 / 月按完整日历区间列轴（未到的日子留空）。所有柱图横轴统一从左到右由旧到新。
@@ -117,6 +118,7 @@ let selection = "all";
 let period = "day"; // "day" | "week" | "month" | "all" | "custom"
 let anchor = new Date(dayStartMs(0));
 let customHours = null;
+let closeRangePicker;
 let loadSeq = 0; // 加载序号，防止过期的异步结果覆盖新视图
 let loading = false;
 let panelVisible = false;
@@ -391,11 +393,11 @@ function nextLocalHour(date) {
   next.setHours(next.getHours() + 1, 0, 0, 0);
   return next;
 }
-// 用 UTC 字段给本地日历上的小时编号，翻页跨度不受相邻两页的时差变化影响。
-function calendarHour(date, hour = date.getHours()) {
+// 用 UTC 字段保存本地钟面上的整点，避免将所选日期按 UTC 解释。
+function calendarHour(date) {
   const clock = new Date(0);
   clock.setUTCFullYear(date.getFullYear(), date.getMonth(), date.getDate());
-  return clock.setUTCHours(hour) / HOUR_MS;
+  return clock.setUTCHours(date.getHours()) / HOUR_MS;
 }
 function dateAtCalendarHour(hour) {
   for (;; hour++) {
@@ -406,17 +408,8 @@ function dateAtCalendarHour(hour) {
     if (local.getMinutes() === 0 && calendarHour(local) === hour) return local;
   }
 }
-function hourLabel(hour) {
-  return String(hour).padStart(2, "0") + ":00";
-}
-function customEndParts(until) {
-  const day = new Date(until.getTime() - 1);
-  const hour = localYmd(day) === localYmd(until) ? until.getHours() : 24;
-  return { day, hour };
-}
 function setCustomHours(start, until) {
-  const end = customEndParts(until);
-  customHours = { start: calendarHour(start), until: calendarHour(end.day, end.hour) };
+  customHours = { start: calendarHour(start), until: calendarHour(until) };
 }
 function isHourlyMode(range = currentRange()) {
   return !!range && range.until - range.start <= 48 * HOUR_MS;
@@ -464,9 +457,8 @@ function rangeText(r = currentRange(), mode = period) {
     const current = now.getFullYear() === r.start.getFullYear() && now.getMonth() === r.start.getMonth();
     return (current ? translate("usage.thisMonth") : "") + r.start.toLocaleDateString(locale(), { year: "numeric", month: "long" });
   }
-  const { day, hour } = customEndParts(r.until);
-  const endDate = localYmd(r.start) === localYmd(day) ? "" : calendarDate(day) + " ";
-  return `${calendarDate(r.start)} ${hourLabel(r.start.getHours())} – ${endDate}${hourLabel(hour)}`;
+  const endDate = localYmd(r.start) === localYmd(r.until) ? "" : calendarDate(r.until) + " ";
+  return `${calendarDate(r.start)} ${hourLabel(r.start.getHours())} – ${endDate}${hourLabel(r.until.getHours())}`;
 }
 /** 按小时柱图的说明尾巴（结果区 meta 文案）。 */
 function hourlyTail() {
@@ -527,8 +519,16 @@ function markUpdated(at) {
   renderedFor = selectionKey();
   renderedAt = Number.isFinite(at) && at > 0 ? at : Date.now();
   const stale = Date.now() - renderedAt >= effectiveTtlMs();
-  const time = new Date(renderedAt).toLocaleTimeString(locale(), { hour12: false });
-  el("#usage-updated").textContent = translate("usage.dataUpdated2", time, stale ? translate("accountFormat.cached") : "");
+  const date = new Date(renderedAt);
+  const time = date.toLocaleTimeString(locale(), { hour12: false });
+  const updated = el("#usage-updated");
+  const label = translate("usage.dataUpdated2", time, stale ? translate("accountFormat.cached") : "");
+  updated.title = label;
+  updated.querySelector("span").textContent = label;
+  const clock = updated.querySelector("time");
+  clock.dateTime = date.toISOString();
+  clock.textContent = time;
+  clock.setAttribute("aria-label", label);
 }
 
 /** 结果缓存有效期：开启定时刷新后与刷新间隔保持一致。 */
@@ -2683,35 +2683,34 @@ function clearRangeErrors() {
   }
 }
 
-function updateRangeLimits() {
-  const now = new Date();
-  const range = currentRange();
-  el("#usage-range-next").disabled = !range || range.until > now;
+function updateRangeLimits(now = new Date()) {
   if (period === "custom") {
-    el("#usage-range-start").max = el("#usage-range-end").max = localYmd(now);
+    el("#usage-range-start").max = localYmd(now) + "T23:00";
+    el("#usage-range-end").max = localHourValue(firstLocalHour(now, 1));
+  } else {
+    const range = currentRange();
+    el("#usage-range-next").disabled = !range || range.until > now;
   }
 }
 
 /** 同步已应用的范围。时钟更新只调整上限，保留尚未提交的输入。 */
 function syncRangeControls() {
+  closeRangePicker?.();
   for (const btn of el("#usage-period").querySelectorAll("[data-period]")) {
     const on = btn.dataset.period === period;
     btn.classList.toggle("active", on);
     btn.setAttribute("aria-selected", on ? "true" : "false");
   }
   const range = currentRange();
-  el("#usage-range-nav").hidden = !range;
+  const custom = period === "custom";
+  el("#usage-range-nav").hidden = !range || custom;
   el("#usage-range-label").textContent = rangeText();
   updateRangeLimits();
   clearRangeErrors();
-  const custom = period === "custom";
   el("#usage-range-custom").hidden = !custom;
   if (custom) {
-    const end = customEndParts(range.until);
-    el("#usage-range-start").value = localYmd(range.start);
-    el("#usage-start-hour").value = String(range.start.getHours());
-    el("#usage-range-end").value = localYmd(end.day);
-    el("#usage-end-hour").value = String(end.hour);
+    el("#usage-range-start").value = localHourValue(range.start);
+    el("#usage-range-end").value = localHourValue(range.until);
   }
 }
 
@@ -2745,66 +2744,46 @@ function setPeriod(next) {
   applyRangeChange();
 }
 
-/** 自定义按选定的钟面小时数翻页，最晚可选到今天 24:00。 */
+/** 日、周、月按周期翻页，最晚翻到当前周期。 */
 function shiftRange(direction) {
   const range = currentRange();
-  if (!range) return;
+  if (!range || period === "custom") return;
   const now = new Date();
   if (direction > 0 && range.until > now) return;
   if (period === "day") anchor = addLocalDays(anchor, direction);
   else if (period === "week") anchor = addLocalDays(anchor, 7 * direction);
-  else if (period === "month") anchor = new Date(anchor.getFullYear(), anchor.getMonth() + direction, 1);
-  else {
-    const span = customHours.until - customHours.start;
-    const step = direction * span;
-    let start = customHours.start + step;
-    // 整页都被跳过时，略过该空区间。
-    while (dateAtCalendarHour(start).getTime() === dateAtCalendarHour(start + span).getTime()) {
-      start += step;
-    }
-    if (direction > 0) start = Math.min(start, calendarHour(now, 24) - span);
-    customHours = { start, until: start + span };
-  }
+  else anchor = new Date(anchor.getFullYear(), anchor.getMonth() + direction, 1);
   applyRangeChange();
 }
 
-function reportRangeError(field, message) {
-  field.setCustomValidity(translate(message));
+function reportRangeError(field, message, ...values) {
+  field.setCustomValidity(translate(message, ...values));
   field.setAttribute("aria-invalid", "true");
   field.reportValidity();
+  return null;
 }
 
-function readRangeEndpoint(dateField, hourField, today) {
-  const dateText = dateField.value;
-  if (!dateText) {
-    reportRangeError(dateField, "usage.selectAStartDateAndAnEnd");
-    return null;
-  }
-  if (dateText > today) {
-    reportRangeError(dateField, "usage.dateAfterToday");
-    return null;
-  }
-  const hour = Number(hourField.value);
-  const date = new Date(`${dateText}T${hourLabel(hour)}:00`);
-  // 24:00 表示次日的起点；时区跳转也可能只跳过半个小时。
-  if (!Number.isFinite(date.getTime()) || date.getMinutes() !== 0
-      || (hour < 24 && (date.getHours() !== hour || localYmd(date) !== dateText))) {
-    reportRangeError(hourField, "usage.invalidLocalHour");
-    return null;
-  }
+function readRangeEndpoint(field, limitMessage) {
+  const value = field.value;
+  if (!value) return reportRangeError(field, "usage.selectRangeDateTimes");
+  if (!/T\d{2}:00$/.test(value)) return reportRangeError(field, "usage.selectWholeHour");
+  const date = parseLocalHour(value);
+  if (!date) return reportRangeError(field, "usage.invalidLocalHour");
+  if (date > new Date(field.max)) return reportRangeError(field, limitMessage, field.max.slice(11));
   return date;
 }
 
 function applyCustomRange() {
+  closeRangePicker?.();
   clearRangeErrors();
   const now = new Date();
-  const today = localYmd(now);
-  let start = readRangeEndpoint(el("#usage-range-start"), el("#usage-start-hour"), today);
+  updateRangeLimits(now);
+  let start = readRangeEndpoint(el("#usage-range-start"), "usage.dateAfterToday");
   if (!start) return;
-  let until = readRangeEndpoint(el("#usage-range-end"), el("#usage-end-hour"), today);
+  let until = readRangeEndpoint(el("#usage-range-end"), "usage.endAfterMidnight");
   if (!until) return;
   if (start > until) [start, until] = [until, start];
-  if (start.getTime() === until.getTime()) return reportRangeError(el("#usage-end-hour"), "usage.emptyTimeRange");
+  if (start.getTime() === until.getTime()) return reportRangeError(el("#usage-range-end"), "usage.emptyTimeRange");
   if (start > now) return reportRangeError(el("#usage-range-start"), "usage.futureTimeRange");
   setCustomHours(start, until);
   applyRangeChange();
@@ -2902,7 +2881,7 @@ export function initUsage() {
       snapshotBtn.disabled = false;
     }
   });
-  // 时间范围：周期按钮 + 左右滑动 + 自定义起止日期（默认「日」= 今天）
+  // 周期导航与自定义日期时间共用同一行，编辑值仅在查询时应用。
   el("#usage-period").addEventListener("click", (event) => {
     const btn = event.target instanceof Element ? event.target.closest("[data-period]") : null;
     if (btn) setPeriod(btn.dataset.period);
@@ -2910,16 +2889,11 @@ export function initUsage() {
   el("#usage-range-prev").addEventListener("click", () => shiftRange(-1));
   el("#usage-range-next").addEventListener("click", () => shiftRange(1));
   el("#usage-range-apply").addEventListener("click", () => applyCustomRange());
-  for (const [selector, lastHour] of [["#usage-start-hour", 23], ["#usage-end-hour", 24]]) {
-    const select = el(selector);
-    for (let hour = 0; hour <= lastHour; hour++) {
-      select.append(new Option(hourLabel(hour), String(hour)));
-    }
-  }
   const customControls = el("#usage-range-custom");
+  closeRangePicker = initUsageRangePicker();
   customControls.addEventListener("input", clearRangeErrors);
   customControls.addEventListener("keydown", (event) => {
-    if (event.key !== "Enter" || event.target === el("#usage-range-apply")) return;
+    if (event.key !== "Enter" || !event.target.matches("input")) return;
     event.preventDefault();
     applyCustomRange();
   });

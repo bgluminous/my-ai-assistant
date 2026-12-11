@@ -1019,6 +1019,7 @@ td.account-actions { white-space: nowrap; }
 .toolbar-side > .icon-action { flex: none; margin-left: 0; }
 .usage-toolbar-meta { display: grid; align-content: center; flex: 1 1 0; min-width: 0; height: 32px; text-align: end; }
 .usage-toolbar-meta span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#usage-updated time { display: none; }
 #usage-sync-inline { min-width: 0; line-height: 15px; }
 #usage-sync-inline:not([hidden]) + #usage-updated,
 .toolbar-side:has(.usage-sync-toggle[aria-expanded="true"]) #usage-sync-inline { display: none; }
@@ -1130,20 +1131,117 @@ td.account-actions { white-space: nowrap; }
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
-.range-custom { flex: 1 0 100%; display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
-.range-endpoint { display: inline-flex; align-items: center; gap: 4px; }
-.range-custom :is(input, select) {
-  width: auto;
+.usage-toolbar .toolbar-group:has(.range-custom:not([hidden])) { flex-wrap: nowrap; }
+.range-custom { flex: none; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.range-custom:not([hidden]) + .toolbar-side { flex: 1 1 0; min-width: min-content; gap: 6px; }
+.range-custom:not([hidden]) + .toolbar-side .usage-sync-toggle { max-inline-size: 9em; }
+.range-custom:not([hidden]) + .toolbar-side .usage-toolbar-meta { container: usage-update / inline-size; }
+@container usage-update (max-width: 8rem) {
+  #usage-updated > span { display: none; }
+  #usage-updated time { display: inline; }
+}
+.range-endpoint {
+  display: inline-flex;
+  align-items: center;
+  height: 32px;
+  padding: 0 3px 0 8px;
   background: var(--field-bg);
   border: 1px solid var(--border);
-  color: var(--text);
   border-radius: var(--radius-sm);
-  padding: 6px 10px;
+}
+.range-endpoint:focus-within, .range-endpoint:has([aria-expanded="true"]) {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--ring);
+}
+.range-endpoint:has([aria-invalid="true"]) { border-color: var(--bad); }
+.range-endpoint input {
+  width: auto;
+  padding: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text);
   font-family: var(--font-sans);
   font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
 }
-.range-custom :is(input, select):focus-visible { outline: none; box-shadow: 0 0 0 3px var(--ring); }
-.range-custom [aria-invalid="true"] { border-color: var(--bad); }
+.range-endpoint input::-webkit-calendar-picker-indicator { display: none; }
+.range-trigger, .picker-icon {
+  display: inline-grid; place-items: center; width: 25px; height: 25px; padding: 0;
+  border: 0; border-radius: 6px; background: transparent; color: var(--muted); cursor: pointer;
+}
+.range-trigger svg, .picker-icon svg, .picker-current-hour svg {
+  width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.7;
+  stroke-linecap: round; stroke-linejoin: round; pointer-events: none;
+}
+.range-trigger:hover, .picker-icon:hover:enabled { background: var(--surface-3); color: var(--text); }
+.range-trigger[aria-expanded="true"] { background: var(--accent-soft); color: var(--accent); }
+.range-custom .compact {
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 550;
+}
+
+@media (max-width: 1240px) {
+  .usage-toolbar .toolbar-group:has(.range-custom:not([hidden])) { gap: 6px; }
+  .toolbar-group:has(.range-custom:not([hidden])) .span-tabs .seg { padding-inline: 7px; }
+  .range-custom { gap: 4px; }
+  .range-endpoint { padding-left: 6px; }
+}
+
+.range-picker {
+  position: fixed; z-index: 70; width: min(508px, calc(100vw - 16px)); overflow: auto;
+  border: 1px solid var(--border-strong); border-radius: 14px; background: var(--surface);
+  color: var(--text); box-shadow: var(--shadow-md), 0 4px 12px rgb(0 0 0 / 12%);
+  font-size: 13px; font-variant-numeric: tabular-nums;
+}
+.range-picker button { font-family: inherit; cursor: pointer; }
+.range-picker button:disabled { cursor: default; }
+.range-picker button:focus-visible, .range-trigger:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.range-picker-header, .range-picker-footer, .picker-section-head { display: flex; align-items: center; gap: 6px; }
+.range-picker-header { padding: 10px 13px 10px 16px; border-bottom: 1px solid var(--border); }
+.range-picker-header strong { color: var(--text-strong); font-size: 14px; }
+#range-picker-value { margin-left: auto; margin-right: 4px; font-size: 12px; color: var(--muted); }
+.range-picker-body { display: grid; grid-template-columns: 1.08fr 1fr; }
+.picker-calendar, .picker-clock { min-width: 0; padding: 11px 14px 13px; }
+.picker-clock { border-inline-start: 1px solid var(--border); background: var(--well); }
+.picker-section-head { min-height: 26px; margin-bottom: 8px; }
+.picker-section-head strong { margin-inline-end: auto; font-size: 13px; color: var(--text-strong); }
+.picker-zone, .range-picker-footer > span { font-size: 11.5px; color: var(--muted); }
+.picker-days [role="row"] { display: grid; grid-template-columns: repeat(7, 1fr); text-align: center; }
+.picker-days [role="columnheader"] { height: 23px; color: var(--muted); font-size: 11px; }
+.picker-days button, .picker-hours button {
+  position: relative; width: 100%; height: 27px; padding: 0; border: 1px solid transparent;
+  border-radius: 6px; background: transparent; color: var(--text); font-size: 12px; font-variant-numeric: tabular-nums;
+}
+.picker-days button:hover:enabled, .picker-hours button:hover:enabled { background: var(--surface-3); }
+.picker-days .outside-month, .picker-days button:disabled, .picker-hours button:disabled { color: var(--faint); }
+.picker-days button:disabled, .picker-hours button:disabled { opacity: .54; }
+.picker-days .in-range { background: var(--accent-soft); border-radius: 4px; }
+.picker-days [aria-current="date"]::after {
+  content: ""; position: absolute; left: calc(50% - 2px); bottom: 1px;
+  width: 4px; height: 4px; background: var(--accent); border-radius: 50%;
+}
+.picker-days [aria-selected="true"] button, .picker-days [aria-selected="true"] button:hover {
+  color: var(--bg); background: var(--accent); font-weight: 700;
+}
+.picker-days [aria-selected="true"] [aria-current="date"]::after { background: currentColor; }
+.picker-hours { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; }
+.picker-hours button { border-color: var(--border); background: var(--surface); font-size: 11.5px; }
+.picker-hours [aria-pressed="true"], .picker-hours [aria-pressed="true"]:hover {
+  color: var(--accent); border-color: var(--accent); background: var(--accent-soft); font-weight: 650;
+}
+.range-picker-footer { padding: 9px 15px; gap: 8px; border-top: 1px solid var(--border); }
+.range-picker-footer > span { margin-right: 3px; }
+.range-picker-footer button {
+  padding: 3px 9px; border: 1px solid var(--border); border-radius: 6px;
+  color: var(--text); background: var(--surface-2); font-size: 12px;
+}
+.range-picker-footer button:hover { color: var(--accent); border-color: var(--accent); }
+.picker-current-hour { display: inline-flex; align-items: center; gap: 5px; margin-inline-start: auto; }
+.picker-current-hour svg { width: 1em; height: 1em; }
 
 .chip-row { display: flex; flex-wrap: wrap; gap: 8px; max-width: 100%; }
 #usage-sources { min-width: 0; }

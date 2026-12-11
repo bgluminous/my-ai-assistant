@@ -130,7 +130,7 @@
               <button type="button" class="seg" role="tab" aria-selected="false" data-period="all" data-i18n="usage.allTime"></button>
               <button type="button" class="seg" role="tab" aria-selected="false" data-period="custom" data-i18n="usage.custom"></button>
             </div>
-            <!-- 区间导航：左右滑动一个周期（自定义按区间长度平移），不越过今天；「全部」时隐藏 -->
+            <!-- 日、周、月按周期翻页；自定义在相同位置编辑起止整点。 -->
             <div id="usage-range-nav" class="range-nav">
               <button id="usage-range-prev" class="icon-action" type="button" data-i18n-title="usage.previousPeriod" data-i18n-aria-label="usage.previousPeriod">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
@@ -140,13 +140,33 @@
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
               </button>
             </div>
+            <div id="usage-range-custom" class="range-custom" hidden>
+              <div class="range-endpoint">
+                <input id="usage-range-start" type="datetime-local" step="3600" required
+                  data-i18n-aria-label="usage.startDateTime" data-i18n-title="usage.startDateTime" />
+                <button class="range-trigger" type="button" aria-haspopup="dialog" aria-expanded="false"
+                  aria-controls="usage-range-picker" data-i18n-aria-label="usage.chooseStart" data-i18n-title="usage.chooseStart">
+                  <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 3v4m10-4v4M3 10h18"/></svg>
+                </button>
+              </div>
+              <span class="muted small" aria-hidden="true">–</span>
+              <div class="range-endpoint">
+                <input id="usage-range-end" type="datetime-local" step="3600" required
+                  data-i18n-aria-label="usage.endDateTime" data-i18n-title="usage.endDateTime" />
+                <button class="range-trigger" type="button" aria-haspopup="dialog" aria-expanded="false"
+                  aria-controls="usage-range-picker" data-i18n-aria-label="usage.chooseEnd" data-i18n-title="usage.chooseEnd">
+                  <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 3v4m10-4v4M3 10h18"/></svg>
+                </button>
+              </div>
+              <button id="usage-range-apply" class="secondary compact" type="button" data-i18n="usage.runQuery"></button>
+            </div>
             <div class="toolbar-side">
               <div class="usage-toolbar-meta">
                 <div id="usage-sync-inline" hidden>
                   <span class="usage-sync-action"></span>
                   <span class="usage-sync-quantity"></span>
                 </div>
-                <span id="usage-updated" class="muted small"></span>
+                <span id="usage-updated" class="muted small"><span></span><time></time></span>
               </div>
               <button id="usage-raw" class="icon-action" type="button" hidden data-i18n-title="usage.viewIndividualUsageEventsForThisAccount" data-i18n-aria-label="usage.viewUsageEvents">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/></svg>
@@ -172,23 +192,9 @@
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
               </button>
             </div>
-            <!-- 自定义起止整点，结束时间不含，可用当日 24:00 表示次日零点 -->
-            <div id="usage-range-custom" class="range-custom" hidden>
-              <div class="range-endpoint">
-                <input id="usage-range-start" type="date" required data-i18n-aria-label="usage.startDate" />
-                <select id="usage-start-hour" data-i18n-aria-label="usage.startHour" data-i18n-title="usage.startHour"></select>
-              </div>
-              <span class="muted small" aria-hidden="true">–</span>
-              <div class="range-endpoint">
-                <input id="usage-range-end" type="date" required data-i18n-aria-label="usage.endDate" />
-                <select id="usage-end-hour" data-i18n-aria-label="usage.endHour" data-i18n-title="usage.endHour"></select>
-              </div>
-              <button id="usage-range-apply" class="secondary compact" type="button" data-i18n="usage.runQuery"></button>
-            </div>
           </div>
           <p id="usage-codex-device-error" class="status bad" role="status" hidden></p>
         </div>
-
         <!-- 本地 Codex 用量分析：扫描本机会话日志折算等价费用；统计范围由上方时间跨度 TAB 决定 -->
         <div id="usage-local-form" class="surface" hidden>
           <div class="row wrap">
@@ -297,6 +303,44 @@
           </div>
         </section>
       </section>
+
+      <!-- 日历浮层以视口定位，放在使用进入动画的面板外。 -->
+      <div id="usage-range-picker" class="range-picker" role="dialog" aria-labelledby="range-picker-title" hidden>
+        <div class="range-picker-header">
+          <strong id="range-picker-title"></strong><span id="range-picker-value" aria-live="polite"></span>
+          <button type="button" class="picker-icon" data-action="close" data-i18n-aria-label="common.close">
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg>
+          </button>
+        </div>
+        <div class="range-picker-body">
+          <div class="picker-calendar">
+            <div class="picker-section-head">
+              <strong id="range-picker-month" aria-live="polite"></strong>
+              <button type="button" class="picker-icon" data-action="prev" data-i18n-aria-label="usage.previousMonth">
+                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m14 6-6 6 6 6"/></svg>
+              </button>
+              <button type="button" class="picker-icon" data-action="next" data-i18n-aria-label="usage.nextMonth">
+                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m10 6 6 6-6 6"/></svg>
+              </button>
+            </div>
+            <div class="picker-days" role="grid" aria-labelledby="range-picker-month"></div>
+          </div>
+          <div class="picker-clock">
+            <div class="picker-section-head"><strong id="range-picker-hours" data-i18n="usage.pickerHour"></strong>
+              <span class="picker-zone" data-i18n="usage.localTime"></span></div>
+            <div class="picker-hours" role="group" aria-labelledby="range-picker-hours"></div>
+          </div>
+        </div>
+        <div class="range-picker-footer">
+          <span data-i18n="usage.fullDayRange"></span>
+          <button type="button" data-day-offset="0" data-i18n="usage.today"></button>
+          <button type="button" data-day-offset="-1" data-i18n="trayPanel.yesterday2"></button>
+          <button type="button" class="picker-current-hour" data-action="current-hour">
+            <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+            <span data-i18n="usage.currentHour"></span>
+          </button>
+        </div>
+      </div>
 
       <!-- ============ 审计日志 ============ -->
       <section id="audit-panel" class="panel" role="tabpanel" hidden>
