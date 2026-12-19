@@ -61,7 +61,13 @@ impl NativeServer {
         if let Some(data) = data {
             request = request.json(&data);
         }
-        let response = request.send().map_err(|_| "opencode_cli_failed")?;
+        let response = request.send().map_err(|error| {
+            if error.is_timeout() {
+                "opencode_cli_timeout"
+            } else {
+                "opencode_cli_failed"
+            }
+        })?;
         if !response.status().is_success() {
             return Err(format!(
                 "opencode_client_http_{}",
@@ -267,6 +273,15 @@ struct Target {
 }
 impl Target {
     fn api(&mut self, method: &str, path: &str, data: Option<Value>) -> Result<Value, String> {
+        self.api_with_timeout(method, path, data, Duration::from_secs(45))
+    }
+    fn api_with_timeout(
+        &mut self,
+        method: &str,
+        path: &str,
+        data: Option<Value>,
+        timeout: Duration,
+    ) -> Result<Value, String> {
         #[cfg(test)]
         {
             let body = data.as_ref().map(Value::to_string);
@@ -288,12 +303,10 @@ impl Target {
         if self.server.is_none() {
             self.server = Some(NativeServer::start(&self.exe, &self.db)?);
         }
-        self.server.as_ref().ok_or("opencode_cli_failed")?.request(
-            method,
-            path,
-            data,
-            Duration::from_secs(45),
-        )
+        self.server
+            .as_ref()
+            .ok_or("opencode_cli_failed")?
+            .request(method, path, data, timeout)
     }
     fn active(&self) -> Result<Option<String>, String> {
         use rusqlite::OptionalExtension;
@@ -314,6 +327,81 @@ impl Target {
             .filter_map(|v| local::identity(opencode::text(v, "id"), &v["value"]))
             .collect())
     }
+    fn install_login(&mut self, login: &VerifiedLogin, before: &mut Attempt) -> Result<(), String> {
+        let mut random = [0u8; 13];
+        getrandom::getrandom(&mut random).map_err(|_| "random_failed")?;
+        let id = format!(
+            "cred_{}",
+            random
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        let auth = &login.auth;
+        // Choose the ID before writing so a lost response can be reconciled without
+        // replaying the POST or deleting a credential created by another client.
+        before.created = Some(id.clone());
+        let result = self.api("post", "/api/credential", Some(json!({
+            "id": id,
+            "integrationID": "opencode",
+            "activate": true,
+            "label": opencode::default_note(&auth.email, &auth.workspace_name, &auth.workspace_id),
+            "value": {
+                "type": "oauth", "methodID": "device",
+                "access": auth.access, "refresh": auth.refresh, "expires": auth.expires_at,
+                "metadata": {
+                    "server": opencode::SERVER, "accountID": login.account_id,
+                    "orgID": auth.workspace_id, "orgName": auth.workspace_name, "email": auth.email
+                }
+            }
+        })));
+        if self.active()?.as_deref() == Some(&id)
+            && self
+                .credentials()?
+                .iter()
+                .any(|c| c.credential_id == id && c.workspace_id == auth.workspace_id)
+        {
+            return Ok(());
+        }
+        Err(result
+            .err()
+            .unwrap_or_else(|| "opencode_switch_not_confirmed".into()))
+    }
+    fn begin_device_oauth(&mut self, ready_timeout: Duration) -> Result<Value, String> {
+        // On cold start, /api/credential works before the device method is registered.
+        // Only poll the read-only integration endpoint. A POST may create an attempt.
+        let deadline = Instant::now() + ready_timeout;
+        let mut delay = Duration::from_millis(150);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("opencode_cli_timeout".into());
+            }
+            match self.api_with_timeout("get", "/api/integration/opencode", None, remaining) {
+                Ok(integration) => {
+                    let methods = integration["methods"]
+                        .as_array()
+                        .ok_or("opencode_cli_invalid_response")?;
+                    if methods
+                        .iter()
+                        .any(|m| m["type"] == "oauth" && m["id"] == "device")
+                    {
+                        break;
+                    }
+                }
+                // Some versions briefly return 404 before listing key and env methods.
+                Err(error) if error == "opencode_client_http_404" => {}
+                Err(error) => return Err(error),
+            }
+            std::thread::sleep(delay.min(deadline.saturating_duration_since(Instant::now())));
+            delay = (delay * 2).min(Duration::from_secs(1));
+        }
+        self.api(
+            "post",
+            "/api/integration/opencode/connect/oauth",
+            Some(json!({"methodID":"device"})),
+        )
+    }
     fn activate(&mut self, id: &str) -> Result<(), String> {
         if !opencode::valid_workspace(id) {
             return Err("opencode_cli_invalid_response".into());
@@ -330,11 +418,61 @@ struct Attempt {
     id: String,
     previous: Option<String>,
     known: Vec<String>,
+    created: Option<String>,
     deadline: i64,
 }
+enum LoginSource {
+    Native,
+    Assistant(tauri::AppHandle),
+}
+
+struct VerifiedLogin {
+    auth: opencode::Credential,
+    account_id: String,
+}
+
+// The Console account ID comes from /api/user, not the workspace membership ID.
+// Check both before sharing a saved session with the selected local installation.
+async fn verified_login(
+    app: &tauri::AppHandle,
+    id: &str,
+    workspace: &str,
+) -> Result<VerifiedLogin, String> {
+    let (mut auth, context) =
+        opencode::account_get_with_credential(app, id, "/api/orgs/current").await?;
+    if auth.workspace_id != workspace
+        || context.pointer("/org/id").and_then(Value::as_str) != Some(workspace)
+        || (!auth.user_id.is_empty() && opencode::text(&context, "userId") != auth.user_id)
+    {
+        return Err("opencode_workspace_mismatch".into());
+    }
+    let user = opencode::get(&auth, "/api/user").await?;
+    let account_id = opencode::text(&user, "id");
+    if !opencode::valid_workspace(account_id)
+        || auth.expires_at <= chrono::Utc::now().timestamp_millis()
+    {
+        return Err("opencode_auth_required".into());
+    }
+    let current = accounts::account_snapshot(id)?;
+    if current.kind != "opencode"
+        || opencode::account_credential(&current).ok().as_ref() != Some(&auth)
+    {
+        return Err("account_changed".into());
+    }
+    auth.email = opencode::text(&user, "email").into();
+    if let Some(name) = context.pointer("/org/name").and_then(Value::as_str) {
+        auth.workspace_name = name.into();
+    }
+    Ok(VerifiedLogin {
+        auth,
+        account_id: account_id.into(),
+    })
+}
+
 struct Job {
     account: String,
     workspace: String,
+    source: LoginSource,
     targets: Vec<Target>,
     index: usize,
     clients: Vec<Value>,
@@ -402,6 +540,24 @@ fn resolve_targets(selection: Option<common::SwitchTarget>) -> Result<(Vec<Targe
     Ok((targets, desktop))
 }
 fn restore(target: &mut Target, attempt: &Attempt) -> Result<(), String> {
+    if let Some(created) = &attempt.created {
+        if target.active()?.as_ref() == Some(created) {
+            if let Some(previous) = &attempt.previous {
+                target.activate(previous)?;
+            }
+        }
+        if target
+            .credentials()?
+            .iter()
+            .any(|c| &c.credential_id == created)
+        {
+            target.api("delete", &format!("/api/credential/{created}"), None)?;
+        }
+        if target.active()? != attempt.previous {
+            return Err("opencode_switch_restore_failed".into());
+        }
+        return Ok(());
+    }
     if let Some(previous) = &attempt.previous {
         return target.activate(previous);
     }
@@ -520,14 +676,20 @@ fn advance(job: &mut Job, key: &str) -> Result<Value, String> {
             .iter()
             .map(|c| c.credential_id.clone())
             .collect();
-        let before = Attempt {
+        let mut before = Attempt {
             id: String::new(),
             previous: previous.clone(),
             known: known.clone(),
+            created: None,
             deadline: chrono::Utc::now().timestamp_millis() + 15 * 60_000,
         };
         target.before = Some(before.clone());
-        if let Some(login) = credentials.iter().find(|c| c.workspace_id == job.workspace) {
+        if let Some(login) = credentials
+            .iter()
+            .rev()
+            .filter(|c| c.workspace_id == job.workspace)
+            .max_by_key(|c| previous.as_ref() == Some(&c.credential_id))
+        {
             let result = target.activate(&login.credential_id);
             if result.is_err() {
                 job.attempt = Some(before.clone());
@@ -536,11 +698,26 @@ fn advance(job: &mut Job, key: &str) -> Result<Value, String> {
             finish_target(job, result);
             continue;
         }
-        let response = match target.api(
-            "post",
-            "/api/integration/opencode/connect/oauth",
-            Some(json!({"methodID":"device"})),
-        ) {
+        if let LoginSource::Assistant(app) = &job.source {
+            // advance runs in spawn_blocking. Reuse the normal serialized refresh path
+            // only for a missing login; local activation must also work offline.
+            let login = tokio::runtime::Handle::current().block_on(verified_login(
+                app,
+                &job.account,
+                &job.workspace,
+            ));
+            let result = login.and_then(|login| target.install_login(&login, &mut before));
+            if before.created.is_some() {
+                target.before = Some(before.clone());
+                if result.is_err() {
+                    job.attempt = Some(before.clone());
+                    restore(target, &before)?;
+                }
+            }
+            finish_target(job, result);
+            continue;
+        }
+        let response = match target.begin_device_oauth(Duration::from_secs(30)) {
             Ok(v) => v,
             Err(error) => {
                 finish_target(job, Err(error));
@@ -555,6 +732,7 @@ fn advance(job: &mut Job, key: &str) -> Result<Value, String> {
             id,
             previous,
             known,
+            created: None,
             deadline: response
                 .pointer("/time/expires")
                 .and_then(Value::as_i64)
@@ -568,7 +746,12 @@ fn advance(job: &mut Job, key: &str) -> Result<Value, String> {
     }
     Ok(completed(job, key))
 }
-pub async fn start(id: String, close_desktop: bool, selection: Option<common::SwitchTarget>) -> Result<Value, String> {
+pub async fn start(
+    app: tauri::AppHandle,
+    id: String,
+    close_desktop: bool,
+    selection: Option<common::SwitchTarget>,
+) -> Result<Value, String> {
     ensure_idle()?;
     let result = tauri::async_runtime::spawn_blocking(move||{
         let account=accounts::account_snapshot(&id)?;
@@ -578,7 +761,24 @@ pub async fn start(id: String, close_desktop: bool, selection: Option<common::Sw
         if running&&!close_desktop{return Err("client_close_required".into());}
         let operation = crate::operations::begin()?;
         if let Some(app)=&desktop {if running&&!local::close_desktop(app){return Err("client_close_failed".into());}}
-        let mut job=Job{account:id,workspace:account.token,targets,index:0,clients:Vec::new(),attempt:None,desktop,was_running:running,launch_finalized:false,_operation:operation};
+        let source = if account.opencode_auth.is_some() {
+            LoginSource::Assistant(app)
+        } else {
+            LoginSource::Native
+        };
+        let mut job = Job {
+            account: id,
+            workspace: account.token,
+            source,
+            targets,
+            index: 0,
+            clients: Vec::new(),
+            attempt: None,
+            desktop,
+            was_running: running,
+            launch_finalized: false,
+            _operation: operation,
+        };
         let key=accounts::new_id();
         let mut result=advance(&mut job,&key);
         if result.is_err() && job.attempt.is_some() {
@@ -753,22 +953,37 @@ pub fn shutdown() {
         if let Some(attempt) = job.attempt.take() {
             if let Some(server) = job.targets[job.index].server.as_ref() {
                 let timeout = Duration::from_secs(1);
-                if !attempt.id.is_empty() { let _ = server.request(
-                    "delete",
-                    &format!("/api/integration/opencode/connect/oauth/{}", attempt.id),
-                    None,
-                    timeout,
-                ); }
-                if let Some(previous) = attempt.previous {
+                if !attempt.id.is_empty() {
+                    let _ = server.request(
+                        "delete",
+                        &format!("/api/integration/opencode/connect/oauth/{}", attempt.id),
+                        None,
+                        timeout,
+                    );
+                }
+                if let Some(previous) = &attempt.previous {
                     let _ = server.request(
                         "post",
                         &format!("/api/credential/{previous}/activate"),
                         None,
                         timeout,
                     );
-                } else if let Ok(Some(active))=job.targets[job.index].active() {
-                    if !attempt.known.contains(&active) {
-                        let _=server.request("delete",&format!("/api/credential/{active}"),None,timeout);
+                }
+                if let Ok(active) = job.targets[job.index].active() {
+                    let remove = match (attempt.created, attempt.previous) {
+                        (Some(id), previous) if previous.is_none() || active == previous => {
+                            Some(id)
+                        }
+                        (None, None) => active.filter(|id| !attempt.known.contains(id)),
+                        _ => None,
+                    };
+                    if let Some(id) = remove {
+                        let _ = server.request(
+                            "delete",
+                            &format!("/api/credential/{id}"),
+                            None,
+                            timeout,
+                        );
                     }
                 }
             }
@@ -808,22 +1023,70 @@ mod tests {
         );
     }
     #[tokio::test]
+    async fn device_oauth_stops_on_timeout_and_never_replays_a_failed_post() {
+        let _fixture = local::tests::native_fixture_lock().lock().await;
+        let mut targets = Vec::new();
+        add_target(&mut targets, "fixture".into(), "fixture.db".into(), "cli");
+        let target = &mut targets[0];
+        local::tests::set_runner(Some(std::sync::Arc::new(|args| {
+            assert_eq!(args, ["api", "get", "/api/integration/opencode"]);
+            let unrelated = json!({"id":"opencode","methods":[
+                {"type":"command","id":"device"}, {"type":"oauth","id":"other"}
+            ]});
+            Ok(unrelated.to_string())
+        })));
+        let result = target.begin_device_oauth(Duration::from_millis(20));
+        assert_eq!(result.unwrap_err(), "opencode_cli_timeout");
+
+        let ready = json!({"id":"opencode","methods":[{"type":"oauth","id":"device"}]});
+        let steps = [
+            ("get", Err("opencode_client_http_401".into())),
+            ("get", Ok(ready.to_string())),
+            ("post", Err("opencode_client_http_500".into())),
+        ];
+        let steps = Mutex::new(steps.into_iter());
+        local::tests::set_runner(Some(std::sync::Arc::new(move |args| {
+            let (method, result) = steps.lock().unwrap().next().expect("unexpected retry");
+            assert_eq!(args[1], method);
+            result
+        })));
+        for error in ["opencode_client_http_401", "opencode_client_http_500"] {
+            let result = target.begin_device_oauth(Duration::from_secs(1));
+            assert_eq!(result.unwrap_err(), error);
+        }
+        local::tests::set_runner(None);
+    }
+    #[tokio::test]
     async fn failed_desktop_launch_restores_only_the_affected_database() {
         let _fixture = local::tests::native_fixture_lock().lock().await;
-        for shared in [true, false] {
+        for (shared, created) in [(true, false), (false, false), (true, true), (false, true)] {
             let root = tempfile::tempdir().unwrap();
             let db_path = root.path().join("desktop.db");
             let db = rusqlite::Connection::open(&db_path).unwrap();
             db.execute_batch("CREATE TABLE credential(id TEXT,integration_id TEXT,active INTEGER,time_created INTEGER); INSERT INTO credential VALUES('previous','opencode',0,1),('target','opencode',1,2);").unwrap();
             let file = db_path.clone();
             local::tests::set_runner(Some(std::sync::Arc::new(move |args| {
-                assert_eq!(
-                    &args[..3],
-                    &["api", "post", "/api/credential/previous/activate"]
-                );
                 let db = rusqlite::Connection::open(&file).unwrap();
-                db.execute("UPDATE credential SET active=(id='previous')", [])
-                    .unwrap();
+                match (args[1], args[2]) {
+                    ("post", "/api/credential/previous/activate") => {
+                        db.execute("UPDATE credential SET active=(id='previous')", [])
+                            .unwrap();
+                    }
+                    ("get", "/api/credential") if created => {
+                        return Ok(json!([{"id":"target","integrationID":"opencode",
+                            "value":{"type":"oauth","metadata":{"server":opencode::SERVER,
+                            "orgID":"wrk_target"}}}])
+                        .to_string());
+                    }
+                    ("delete", "/api/credential/target") if created => {
+                        assert_eq!(
+                            db.execute("DELETE FROM credential WHERE id='target' AND active=0", [])
+                                .unwrap(),
+                            1
+                        );
+                    }
+                    _ => panic!("unexpected rollback request"),
+                }
                 Ok("null".into())
             })));
             local::tests::set_launch_fixture(Some(false));
@@ -842,12 +1105,18 @@ mod tests {
             targets[0].before = Some(Attempt {
                 id: String::new(),
                 previous: Some("previous".into()),
-                known: vec!["previous".into(), "target".into()],
+                known: if created {
+                    vec!["previous".into()]
+                } else {
+                    vec!["previous".into(), "target".into()]
+                },
+                created: created.then(|| "target".into()),
                 deadline: 0,
             });
             let mut job = Job {
                 account: "fixture".into(),
                 workspace: "wrk_target".into(),
+                source: LoginSource::Native,
                 index: targets.len(),
                 targets,
                 clients: vec![
@@ -862,6 +1131,12 @@ mod tests {
             };
             let result = completed(&mut job, "operation");
             assert_eq!(result["switched"], false);
+            assert_eq!(
+                db.query_row("SELECT COUNT(*) FROM credential", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                if created { 1 } else { 2 }
+            );
             assert_eq!(
                 result["clients"][0]["status"],
                 if shared { "failed" } else { "success" }

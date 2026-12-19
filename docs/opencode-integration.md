@@ -23,7 +23,7 @@ Go $10，Go Plus $40，Go Teams 每成员 $20。Teams 使用接口返回的成�
 | 轮询 | `POST /console/auth/device/token` | 设备码 grant；处理 pending、slow_down、拒绝和超时 |
 | 续期 | 同上 | refresh_token grant；access_token、refresh_token、expires_in、org_id |
 | 身份 | `GET /console/api/orgs/current` | org.id、org.name、userId、hasGoSubscription |
-| 用户 | `GET /console/api/user` | email，仅作为账户说明 |
+| 用户 | `GET /console/api/user` | id 用作客户端的 accountID，email 用作账户说明 |
 
 设备码与令牌不发给前端；前端只收到授权地址、用户码、尝试 ID 和脱敏账户视图。
 设备码接口的授权地址可能是 `/console/device?...` 相对路径，
@@ -166,6 +166,8 @@ serviceAccountId，不把成员切片拼成工作区总量。汇总可能存在�
 | 版本与路径 | `opencode --version`、`opencode debug paths db` |
 | 本机身份导入 | 只读 V2 credential 表的工作区身份，不导入原生 OAuth 会话 |
 | 查询与激活 | `GET /api/credential`、`POST /api/credential/{id}/activate` |
+| 保存已有授权 | `POST /api/credential`，指定凭据 ID，保存并激活已校验的工作区登录 |
+| 查询授权方式 | `GET /api/integration/opencode`，检查 `methods` 中的 `oauth` 类型和 `device` 标识 |
 | 原生授权 | `POST /api/integration/opencode/connect/oauth`，methodID=device |
 | 轮询与取消 | 同一路径加 attemptID，分别使用 get / delete |
 
@@ -175,9 +177,19 @@ serviceAccountId，不把成员切片拼成工作区总量。汇总可能存在�
 邮箱尚未获取时回退到工作区名称。清空已有备注可恢复自动命名。
 账户读取异常统一通过状态列的感叹号悬停查看，包含失败字段与缓存时间，
 不再额外占用用量摘要或余额下方的行。
-恢复备份后根据工作区重新寻找本机登录；没有对应凭据时使用客户端原生授权。
-原生授权完成后核对工作区，选择错误且原来有登录时恢复原登录。
-本应用的续期仅修改自己的加密副本，从不将其令牌写入 OpenCode 数据库。
+
+切换时按工作区查找本机登录，恢复备份后也会重新查找。
+
+1. 已有本机登录时直接激活，保留客户端自己的会话。
+2. 本机没有登录而助手已获授权时，使用助手现有的续期策略，核对工作区、成员和账户身份。
+   核对通过后，由官方凭据接口将该会话保存到所选客户端。请求结果不明时，
+   通过预先生成的凭据 ID、工作区和活动登录确认结果，避免重复创建。
+   校验失败会返回错误，不自动使用浏览器当前登录的账号。
+3. 两边都没有授权时才发起原生授权。助手最多等待 30 秒，期间只重试授权方式查询，
+   确认设备授权可用后再发起一次授权。授权完成后核对工作区，选错时恢复原登录。
+
+首次保存后，助手和客户端各持有该会话的凭据。普通用量刷新只更新助手的加密副本。
+删除助手账户不会注销客户端登录。需要注销时，请在 OpenCode 中管理本机登录。
 
 配置分别支持 CLI、Desktop 及两端已有数据库的绝对路径，留空使用自动检测。
 Desktop 单独安装时使用应用包内置 CLI；Windows 支持 `ai.opencode.desktop` 安装目录。
@@ -204,8 +216,9 @@ node --experimental-vm-modules --test scripts/test-opencode-cache.mjs scripts/te
 Rust 测试复用生产解析、归档、OAuth 与客户端适配模块，只替换 IPC、设置与网络 / CLI 传输。
 覆盖加密绑定、独立续期并发、取消与超时、三档套餐、纯按量、单项权限失败、
 分页重复和中断、迟到记录、官方调用过滤、时区边界、覆盖缺口及备份往返。
-客户端夹具使用隔离 SQLite，验证激活、原生授权成功、取消和工作区错误回滚。
+客户端夹具使用隔离 SQLite，验证直接激活、首次保存、响应丢失、原生授权和失败回滚。
 JavaScript 测试覆盖月费、等价费用展示、按账户缓存、恢复失效和跨窗口刷新。
 
-真实验证仅执行官方状态与用量 GET；浏览器交互授权和真实客户端写入切换
-仍需在运行应用时验收。当前测试不能代替这两项端到端验证。
+在运行中的应用验证 Desktop 时，先确认原登录，选择一个已在助手授权、
+尚无本机登录的工作区。核对首次切换和往返切换的活动工作区、登录条数及重启结果。
+上述隔离测试不覆盖真实浏览器交互和客户端重启。

@@ -65,7 +65,7 @@ pub struct Account {
     /// 也是「强制写入 auth.json」的数据源。发给前端的视图里去掉。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_auth: Option<String>,
-    /// OpenCode 独立授权。token 仅保存工作区 ID；此副本不发给前端、不写入客户端。
+    /// OpenCode 授权的加密副本，不发给前端。切换时可向缺少登录的本机客户端提供已校验的会话。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opencode_auth: Option<String>,
     /// 上次刷新时间（unix 秒）。

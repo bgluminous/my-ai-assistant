@@ -73,6 +73,10 @@ Existing CLI sessions keep running. Save open work before switching a desktop cl
 share a credential store may pick up the new login the next time they read it. The success dialog
 closes after three seconds.
 
+OpenCode reuses the selected workspace's local login when available. If the client has no
+matching login, the assistant verifies its saved authorization and stores the credentials in
+the selected client. Browser sign-in is needed only when neither has a saved login.
+
 On first use, bind Claude Desktop to the selected account by signing in to the official client when
 prompted. Completing or cancelling the binding restores the previous Desktop login. If binding is
 interrupted, save your work in Claude Desktop, then select **Restore original login** in the
@@ -138,7 +142,7 @@ sign in to the selected account in the official client, then confirm in the assi
 reopens the previous profile if it was running. These desktop profiles stay on this machine.
 Codex uses its configured credential store. Unlock the desktop keyring for an import or switch
 when using Secret Service. Background login monitoring on Linux watches the file store.
-OpenCode V2 uses its own CLI to authorize the selected workspace.
+OpenCode V2 uses its own CLI to manage workspace logins.
 
 ## System Tray
 

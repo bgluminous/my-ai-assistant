@@ -1,5 +1,5 @@
 //! OpenCode Console：独立设备码授权、套餐与余额。token 字段仅保存工作区 ID；
-//! access/refresh token 始终在 opencode_auth 加密副本中，不复用客户端的 OAuth 会话。
+//! 助手的授权存入 opencode_auth 加密副本。切换时可将已校验的会话保存到所选本机客户端。
 use crate::{accounts, http, local_crypto};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -13,7 +13,7 @@ use tauri::AppHandle;
 pub const SERVER: &str = "https://opencode.ai/console";
 const CLIENT_ID: &str = "opencode-cli";
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Credential {
     pub server: String,
@@ -265,6 +265,17 @@ fn apply_token(credential: &mut Credential, body: &Value) -> Result<(), String> 
 }
 
 pub async fn account_get(app: &AppHandle, id: &str, path: &str) -> Result<Value, String> {
+    account_get_with_credential(app, id, path)
+        .await
+        .map(|(_, body)| body)
+}
+
+/// 返回实际取得响应的那份凭据，包括遇到 401 后换用的新凭据。
+pub(crate) async fn account_get_with_credential(
+    app: &AppHandle,
+    id: &str,
+    path: &str,
+) -> Result<(Credential, Value), String> {
     let auth = credential(app, id, None).await?;
     match get(&auth, path).await {
         Err(e) if e == "opencode_http_401" => {
@@ -273,9 +284,10 @@ pub async fn account_get(app: &AppHandle, id: &str, path: &str) -> Result<Value,
             if renewed.access == auth.access {
                 return Err(e);
             }
-            get(&renewed, path).await
+            let body = get(&renewed, path).await?;
+            Ok((renewed, body))
         }
-        result => result,
+        result => Ok((auth, result?)),
     }
 }
 

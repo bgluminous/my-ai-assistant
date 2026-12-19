@@ -431,16 +431,21 @@ pub(crate) fn linked_status() -> Result<Value,String> {
     }
     Ok(result)
 }
-pub(crate) async fn switch_linked(id:String,close_desktop:bool,target:Option<crate::local_client::SwitchTarget>)->Result<Value,String>{
-    let _guard=native_lock().lock().await;
-    crate::opencode_clients::start(id,close_desktop,target).await
+pub(crate) async fn switch_linked(
+    app: tauri::AppHandle,
+    id: String,
+    close_desktop: bool,
+    target: Option<crate::local_client::SwitchTarget>,
+) -> Result<Value, String> {
+    let _guard = native_lock().lock().await;
+    crate::opencode_clients::start(app, id, close_desktop, target).await
 }
 #[tauri::command]
-pub async fn opencode_switch_local(id:String)->Result<Value,String>{
-    let _operation=crate::operations::begin()?;
-    let _lease=crate::linked_clients::lease("opencode")?;
-    let _queue=accounts::refresh_queue("opencode")?.lock().await;
-    switch_linked(id,false,None).await
+pub async fn opencode_switch_local(app: tauri::AppHandle, id: String) -> Result<Value, String> {
+    let _operation = crate::operations::begin()?;
+    let _lease = crate::linked_clients::lease("opencode")?;
+    let _queue = accounts::refresh_queue("opencode")?.lock().await;
+    switch_linked(app, id, false, None).await
 }
 #[tauri::command]
 pub async fn opencode_client_oauth_poll(id:String,cancel:bool)->Result<Value,String>{

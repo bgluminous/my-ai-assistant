@@ -81,7 +81,7 @@ pub async fn local_clients_switch(
         return Err("account_kind_mismatch".into());
     }
     if kind == "opencode" {
-        return opencode_local::switch_linked(id, close_desktop, target).await;
+        return opencode_local::switch_linked(app, id, close_desktop, target).await;
     }
     let st = status(&kind, Some(&id))?;
     let (cli,desktop)=common::selected_clients(target,st["cli"]["installed"]==true,st["desktop"]["installed"]==true)?;

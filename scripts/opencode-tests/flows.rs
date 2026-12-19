@@ -33,8 +33,7 @@ fn add(id: &str, workspace: &str) -> String {
 }
 
 #[tokio::test]
-async fn independent_sessions_refresh_once_per_account_and_native_activation_uses_only_native_credentials(
-) {
+async fn independent_sessions_refresh_once_and_switch_the_selected_native_workspace() {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let requests = calls.clone();
     opencode::tests::set_transport(Some(Arc::new(move |method, path, secret| {
@@ -256,6 +255,8 @@ async fn native_contract() {
     let status = state.clone();
     let activations = Arc::new(Mutex::new(Vec::new()));
     let activated = activations.clone();
+    let oauth_calls = Arc::new(Mutex::new(Vec::new()));
+    let calls = oauth_calls.clone();
     opencode_local::tests::set_runner(Some(Arc::new(move |args| {
         let db = rusqlite::Connection::open(&db_path).unwrap();
         if args == ["--version"] {
@@ -268,6 +269,26 @@ async fn native_contract() {
                 json!(s.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).unwrap()
                     .map(|r|{let (id,value)=r.unwrap();json!({"id":id,"integrationID":"opencode","value":serde_json::from_str::<Value>(&value).unwrap()})}).collect::<Vec<_>>())
             }
+            ("post", "/api/credential") => {
+                let input: Value = serde_json::from_str(args[4]).unwrap();
+                assert_eq!(input["integrationID"], "opencode");
+                assert_eq!(input["activate"], true);
+                let login = &input["value"];
+                assert_eq!(login["type"], "oauth");
+                assert_eq!(login["methodID"], "device");
+                assert_eq!(login["metadata"]["accountID"], "account_fixture");
+                assert_eq!(login["metadata"]["orgID"], "wrk_saved");
+                assert_eq!(login["access"], "replacement-access");
+                assert_eq!(login["refresh"], "fresh-refresh");
+                db.execute("UPDATE credential SET active=0", []).unwrap();
+                db.execute(
+                    "INSERT INTO credential VALUES(?1,'opencode',?2,1,4,4)",
+                    rusqlite::params![input["id"].as_str().unwrap(), login.to_string()],
+                )
+                .unwrap();
+                // Native commit succeeded, but the response was lost.
+                return Err("opencode_cli_timeout".into());
+            }
             ("post", path) if path.ends_with("/activate") => {
                 let id = path
                     .strip_prefix("/api/credential/")
@@ -279,7 +300,24 @@ async fn native_contract() {
                     .unwrap();
                 Value::Null
             }
+            ("get", "/api/integration/opencode") => {
+                // A cold V2 server can serve credentials before the device plugin loads.
+                let mut calls = calls.lock().unwrap();
+                calls.push("get");
+                match calls.len() {
+                    1 => return Err("opencode_client_http_404".into()),
+                    2 => json!({"id":"opencode","methods":[{"type":"key"},{"type":"env"}]}),
+                    _ => {
+                        json!({"data":{"id":"opencode","methods":[{"type":"oauth","id":"device"}]}})
+                    }
+                }
+            }
             ("post", "/api/integration/opencode/connect/oauth") => {
+                let mut calls = calls.lock().unwrap();
+                calls.push("post");
+                if calls.len() < 4 {
+                    return Err("opencode_client_http_500".into());
+                }
                 assert_eq!(args[3], "--data");
                 assert_eq!(
                     serde_json::from_str::<Value>(args[4]).unwrap()["methodID"],
@@ -300,12 +338,13 @@ async fn native_contract() {
         .unwrap()
         .opencode_auth;
     assert_eq!(
-        opencode_local::opencode_switch_local("refresh-b".into())
+        opencode_local::opencode_switch_local(AppHandle, "refresh-b".into())
             .await
             .unwrap()["state"],
         "complete"
     );
     assert_eq!(*activations.lock().unwrap(), vec!["cred_b"]);
+    assert!(oauth_calls.lock().unwrap().is_empty());
     assert_eq!(
         accounts::account_snapshot("refresh-b")
             .unwrap()
@@ -320,12 +359,92 @@ async fn native_contract() {
         native_auth("wrk_b")
     );
 
-    add("new-native", "wrk_native_new");
-    let started = opencode_local::opencode_switch_local("new-native".into()).await.unwrap();
+    add("saved-login", "wrk_saved");
+    opencode::tests::set_transport(Some(Arc::new(|method, path, _| match (method, path) {
+        ("POST", "/auth/device/token") => Ok((
+            200,
+            json!({"access_token":"fresh-access",
+                "refresh_token":"fresh-refresh","expires_in":3600,"org_id":"wrk_saved"}),
+        )),
+        ("GET", "/api/orgs/current") => Ok((200, json!({"org":{"id":"wrk_other"}}))),
+        _ => panic!("workspace mismatch must stop verification"),
+    })));
+    let failed = opencode_local::opencode_switch_local(AppHandle, "saved-login".into())
+        .await
+        .unwrap();
+    assert_eq!(failed["clients"][0]["error"], "opencode_workspace_mismatch");
+    assert!(oauth_calls.lock().unwrap().is_empty());
+    assert_eq!(opencode_local::read_identities().unwrap().len(), 2);
+
+    // Reauthorizing the same member while the workspace request is in flight must
+    // not let the new session inherit the previous session's verification.
+    let saved = accounts::account_snapshot("saved-login").unwrap();
+    let mut replacement = opencode::account_credential(&saved).unwrap();
+    replacement.access = "replacement-access".into();
+    opencode::tests::set_transport(Some(Arc::new(move |_, path, access| match path {
+        "/api/orgs/current" => {
+            assert_eq!(access, "fresh-access");
+            accounts::replace_opencode_auth(
+                &AppHandle,
+                "saved-login",
+                saved.opencode_auth.as_deref(),
+                &replacement,
+            )?;
+            Ok((200, json!({"org":{"id":"wrk_saved"},"userId":"fixture"})))
+        }
+        "/api/user" => {
+            assert_eq!(access, "fresh-access");
+            Ok((200, json!({"id":"account_fixture","email":"fixture@example.invalid"})))
+        }
+        _ => panic!("unexpected Console request during reauthorization"),
+    })));
+    let changed = opencode_local::opencode_switch_local(AppHandle, "saved-login".into())
+        .await
+        .unwrap();
+    assert_eq!(changed["clients"][0]["error"], "account_changed");
+    assert_eq!(opencode_local::read_identities().unwrap().len(), 2);
+    assert!(oauth_calls.lock().unwrap().is_empty());
+
+    opencode::tests::set_transport(Some(Arc::new(|method, path, _| {
+        let body = match (method, path) {
+            ("GET", "/api/orgs/current") => {
+                json!({"org":{"id":"wrk_saved","name":"Saved"},"userId":"fixture"})
+            }
+            ("GET", "/api/user") => {
+                json!({"id":"account_fixture","email":"fixture@example.invalid"})
+            }
+            _ => panic!("unexpected Console request"),
+        };
+        Ok((200, body))
+    })));
+    let result = opencode_local::opencode_switch_local(AppHandle, "saved-login".into())
+        .await
+        .unwrap();
+    assert_eq!(result["switched"], true);
+    assert!(!result.to_string().contains("replacement-access"));
+    assert!(!result.to_string().contains("fresh-refresh"));
+    assert!(oauth_calls.lock().unwrap().is_empty());
+    opencode::tests::set_transport(None);
+    for id in ["refresh-b", "saved-login", "refresh-b"] {
+        let result = opencode_local::opencode_switch_local(AppHandle, id.into())
+            .await
+            .unwrap();
+        assert_eq!(result["switched"], true);
+    }
+    assert_eq!(opencode_local::read_identities().unwrap().len(), 3);
+    assert!(oauth_calls.lock().unwrap().is_empty());
+
+    // An imported workspace with no independent authorization still needs device login.
+    accounts::save_opencode(&AppHandle, None, "wrk_native_new", "", "", None).unwrap();
+    let imported = settings::read(|s| s.accounts.last().unwrap().id.clone()).unwrap();
+    let started = opencode_local::opencode_switch_local(AppHandle, imported.clone())
+        .await
+        .unwrap();
+    assert_eq!(*oauth_calls.lock().unwrap(), ["get", "get", "get", "post"]);
     assert_eq!(started["state"], "pending");
     let mut attempt_id = started["id"].as_str().unwrap().to_string();
     assert!(opencode_local::with_client_config_update(||Ok(())).is_err());
-    assert!(opencode_local::opencode_switch_local("refresh-a".into())
+    assert!(opencode_local::opencode_switch_local(AppHandle, "refresh-a".into())
         .await
         .is_err());
     assert_eq!(
@@ -356,7 +475,7 @@ async fn native_contract() {
         "cred_b"
     );
     *state.lock().unwrap() = "pending".into();
-    let started = opencode_local::opencode_switch_local("new-native".into()).await.unwrap();
+    let started = opencode_local::opencode_switch_local(AppHandle, imported.clone()).await.unwrap();
     attempt_id = started["id"].as_str().unwrap().to_string();
     assert_eq!(
         opencode_local::opencode_client_oauth_poll(attempt_id.clone(), true)
@@ -369,7 +488,7 @@ async fn native_contract() {
             .await
             .is_ok()
     );
-    let started = opencode_local::opencode_switch_local("new-native".into()).await.unwrap();
+    let started = opencode_local::opencode_switch_local(AppHandle, imported).await.unwrap();
     attempt_id = started["id"].as_str().unwrap().to_string();
     db.execute(
         "INSERT INTO credential VALUES('cred_new','opencode',?1,0,3,3)",
@@ -402,7 +521,7 @@ async fn native_contract() {
 fn desktop_command_futures_are_send() {
     fn send<T: Send>(_: T) {}
     send(opencode::opencode_oauth_poll(AppHandle, "fixture".into()));
-    send(opencode_local::opencode_switch_local("fixture".into()));
+    send(opencode_local::opencode_switch_local(AppHandle, "fixture".into()));
     send(crate::opencode_store::opencode_usage_fetch(
         AppHandle,
         "fixture".into(),

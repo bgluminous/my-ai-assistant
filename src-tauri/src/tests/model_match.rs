@@ -72,6 +72,8 @@ fn plain_models_still_resolve() {
 fn gpt_models_keep_versions_and_speed_tiers() {
     let t = table();
     for (raw, expected) in [
+        ("gpt-6.3-astra-high", "gpt-6.3-astra"),
+        ("cursor-gpt-6_3-astra-thinking-max-fast", "gpt-6.3-astra-fast"),
         ("gpt-6.2-astra", "gpt-6.2-astra"),
         ("gpt-6-2-astra-high", "gpt-6.2-astra"),
         (" cursor-GPT-6_2-astra-thinking-max ", "gpt-6.2-astra"),
@@ -101,7 +103,7 @@ fn gpt_models_keep_versions_and_speed_tiers() {
         assert_eq!(resolve(&t, &display_key(&t, raw)).unwrap().0, "gpt-6.2-astra-ultrafast");
     }
     for raw in [
-        "gpt-6.2", "gpt-6-2", "gpt-6.2-terra", "gpt-6.3-astra-high",
+        "gpt-6.2", "gpt-6-2", "gpt-6.2-terra", "gpt-6.4-astra-high",
         "gpt-6.3-astra-ultrafast", "gpt-6.1-terra-xhigh-ultrafast",
         "gpt-6.1-terra-ultrafast-2026-11-18",
     ] {
