@@ -1695,6 +1695,16 @@ input.price-input {
 .settings-group .compact-select { width: min(100%, 240px); }
 .settings-group .settings-path-row { margin-top: 0; gap: 8px; }
 .settings-group .settings-key-clear { margin-top: 10px; }
+.sync-reset-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 14px;
+}
+.sync-reset-row > div { min-width: 0; font-size: 12px; color: var(--muted); }
+.sync-reset-row code { display: block; margin-top: 4px; overflow-wrap: anywhere; color: var(--text); }
 .settings-path-row > .grow { flex-basis: 200px; min-width: 0; }
 .settings-panel > .sync-setup,
 .settings-panel > .status { margin: 0; }

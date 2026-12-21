@@ -226,6 +226,7 @@ pub fn run() {
             codex_sync::codex_usage_devices,
             codex_sync::codex_usage_query,
             codex_sync::codex_usage_cache_clear,
+            codex_sync::codex_usage_reset_device,
             storage_upgrade::storage_upgrade_status,
             storage_upgrade::storage_upgrade_start,
             codex_local::codex_switch_local,

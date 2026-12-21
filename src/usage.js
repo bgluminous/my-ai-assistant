@@ -2834,7 +2834,7 @@ export function initUsage() {
     loading = false;
     setLoadingHint(false);
     overviewResults.delete("local");
-    if (event.detail?.reason === "config") {
+    if (["config", "reset"].includes(event.detail?.reason)) {
       codexDevices = null;
       rebuildChips();
     }

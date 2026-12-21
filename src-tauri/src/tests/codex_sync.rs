@@ -37,6 +37,7 @@ impl Center {
     fn new() -> Self {
         Self {
             info: RefCell::new(Handshake {
+                deleted_device_ids: Vec::new(),
                 capabilities: Vec::new(),
                 protocol_version: 1,
                 space_id: "space".into(),
@@ -137,6 +138,13 @@ impl Transport for Center {
         let mut records = Vec::new();
         let mut devices = Vec::new();
         for change in &self.changes.borrow()[start..next] {
+            let source = match change {
+                Change::Record(r) => &r.device_id,
+                Change::Device(d) => &d.device_id,
+            };
+            if info.deleted_device_ids.contains(source) {
+                continue;
+            }
             match change {
                 Change::Record(r) if Some(r.device_id.as_str()) != exclude_device_id => {
                     records.push(r.clone())
@@ -226,7 +234,10 @@ fn selected_devices_partition_copied_usage_and_costs() {
 }
 
 fn add(s: &store::Store, n: usize) {
-    for i in 0..n {
+    add_range(s, 0..n);
+}
+fn add_range(s: &store::Store, range: std::ops::Range<usize>) {
+    for i in range {
         let r = store::Record::Usage {
             session_id: format!("s{i}"),
             timestamp_ms: Some(i as i64),
@@ -372,7 +383,7 @@ fn disabled_defaults_and_https_only() {
     assert!(!c.configured());
     assert!(c.use_proxy);
     assert_eq!(c.profile().unwrap(), "");
-    assert!(HttpTransport::new(&c).is_err());
+    assert!(HttpTransport::new(&c, "a".repeat(32)).is_err());
     for url in [
         "http://example.com",
         "https://user:pass@example.com",
@@ -495,6 +506,7 @@ fn backup_carries_connection_but_preserves_target_machine_fields() {
 #[test]
 fn bad_protocol_and_hash_are_rejected() {
     assert!(Handshake {
+        deleted_device_ids: Vec::new(),
         capabilities: Vec::new(),
         protocol_version: 2,
         space_id: "s".into(),
@@ -503,6 +515,7 @@ fn bad_protocol_and_hash_are_rejected() {
     .validate()
     .is_err());
     assert!(Handshake {
+        deleted_device_ids: Vec::new(),
         capabilities: Vec::new(),
         protocol_version: 1,
         space_id: String::new(),
@@ -741,6 +754,8 @@ fn http_once(response: String) -> (HttpTransport, std::thread::JoinHandle<String
             .unwrap(),
         base: format!("http://{addr}/prefix"),
         key: "test-only-shared-key".into(),
+        device_id: "a".repeat(32),
+        use_v2: AtomicBool::new(false),
     };
     (t, server)
 }
@@ -895,6 +910,7 @@ fn http_contract_auth_paths_payload_and_opaque_cursor() {
     h.validate().unwrap();
     let request = server.join().unwrap();
     assert!(request.starts_with("GET /prefix/api/v1/codex-usage/handshake HTTP/1.1"));
+    assert!(request.to_ascii_lowercase().contains(&format!("x-maa-device-id: {}", "a".repeat(32))));
     assert!(request
         .to_ascii_lowercase()
         .contains("authorization: bearer test-only-shared-key\r\n"));
@@ -976,6 +992,8 @@ fn http_rejects_auth_errors_redirects_versions_and_oversized_data() {
         (401, "sync_unauthorized"),
         (403, "sync_forbidden"),
         (409, "sync_reset_required"),
+        (410, "sync_device_deleted"),
+        (426, "sync_upgrade_required"),
         (429, "sync_rate_limited"),
         (503, "sync_server"),
         (302, "sync_protocol_invalid"),
@@ -1374,6 +1392,8 @@ fn authentication_pauses_and_transient_failures_back_off_until_success() {
     for code in [
         "sync_unauthorized",
         "sync_forbidden",
+        "sync_device_deleted",
+        "sync_upgrade_required",
         "sync_protocol_invalid",
     ] {
         state.record_result(&Err(code.into()));

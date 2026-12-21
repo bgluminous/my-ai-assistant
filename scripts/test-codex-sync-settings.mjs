@@ -10,7 +10,7 @@ import { parseHTML } from "linkedom";
 const source = await readFile(new URL("../src/usage_sync.js", import.meta.url), "utf8");
 const html = await readFile(new URL("../src/index.html", import.meta.url), "utf8");
 const trayHtml = await readFile(new URL("../src/tray.html", import.meta.url), "utf8");
-async function fixture(state = "idle", configOverrides = {}, markup = html) {
+async function fixture(state = "idle", configOverrides = {}, markup = html, confirm = async () => false) {
   const requests = [];
   const listeners = new Map();
   const { document } = parseHTML(markup);
@@ -41,6 +41,11 @@ async function fixture(state = "idle", configOverrides = {}, markup = html) {
     this.setExport("invoke", async (command, args) => {
       requests.push({ command, args });
       if (command === "codex_usage_sync_get") return config;
+      if (command === "codex_usage_reset_device") {
+        assert.equal(args.deviceId, config.deviceId);
+        config.deviceId = "b".repeat(32);
+        return { deviceId: config.deviceId, name: "MAA-test-bbbbbbbb" };
+      }
       if (command === "codex_usage_sync_status") return status;
       if (command === "codex_usage_sync_test") return { protocolVersion: 1, spaceId: "account", epoch: "epoch" };
       if (command === "codex_usage_sync_set") {
@@ -56,7 +61,7 @@ async function fixture(state = "idle", configOverrides = {}, markup = html) {
     });
     this.setExport("fillStatus", (node, kind, text) => { node.kind = kind; node.textContent = typeof text === "function" ? text() : text; });
     this.setExport("resetError", (error) => String(error));
-    this.setExport("copyText", async () => {});
+    this.setExport("copyText", async text => { requests.push({ command: "copyText", text }); });
     this.setExport("toast", () => {});
   }, { context });
   const errors = new vm.SourceTextModule(await readFile(new URL("../src/sync_errors.js", import.meta.url), "utf8"), { context });
@@ -78,7 +83,7 @@ async function fixture(state = "idle", configOverrides = {}, markup = html) {
     api.initTraySyncStatus();
     await api.refreshSyncStatus();
   } else {
-    api.initSyncSettings();
+    api.initSyncSettings(confirm);
     await api.loadSyncSettings();
   }
   requests.length = 0;
@@ -192,6 +197,31 @@ test("keyboard focus and touch open the card, while Escape, focus-out and an out
   assert.deepEqual(f.requests, []);
 });
 
+test("reset requires confirmation, rotates only the local ID and preserves unsaved settings", async () => {
+  let approved = false;
+  const old = "a".repeat(32);
+  const f = await fixture("idle", { deviceId: old }, html, async dialog => {
+    assert.equal(dialog.danger, true);
+    assert.equal(dialog.focusCancel, true);
+    assert.ok(dialog.body.includes(old));
+    assert.match(dialog.body, /尚未上传/);
+    assert.match(dialog.body, /服务器.*保留/);
+    return approved;
+  });
+  f.el("#gpt-sync-device-name").value = "未保存名称";
+  await f.click("#gpt-sync-reset-device");
+  assert.equal(f.el("#gpt-sync-device-id").textContent, old);
+  assert.equal(f.requests.filter(r => r.command !== "codex_usage_sync_status").length, 0);
+  approved = true;
+  await f.click("#gpt-sync-reset-device");
+  assert.equal(f.el("#gpt-sync-device-id").textContent, "b".repeat(32));
+  assert.equal(f.el("#gpt-sync-device-name").value, "未保存名称");
+  assert.equal(f.el("#gpt-sync-device-name").placeholder, "MAA-test-bbbbbbbb");
+  assert.deepEqual(f.requests.filter(r => r.command !== "codex_usage_sync_status").map(r => r.command),
+    ["codex_usage_reset_device"]);
+  assert.equal(f.el("#gpt-sync-reset-device").disabled, false);
+});
+
 test("connection test uses the form without saving or starting sync", async () => {
   for (const useProxy of [false, true]) {
     const f = await fixture("idle", { useProxy: !useProxy });
@@ -205,7 +235,7 @@ test("connection test uses the form without saving or starting sync", async () =
     assert.equal(actions[0].args.config.key, "replacement-test-key");
     assert.equal(actions[0].args.config.useProxy, useProxy);
     assert.equal("intervalMinutes" in actions[0].args.config, false);
-    assert.match(f.el("#gpt-sync-result").textContent, /未上传数据或登记设备/);
+    assert.match(f.el("#gpt-sync-result").textContent, /未上传用量或登记设备/);
     await f.api.loadSyncSettings();
     assert.equal(f.el("#gpt-sync-use-proxy").checked, !useProxy);
   }
@@ -252,6 +282,22 @@ test("paused account stays visible in usage and the Done save path remains avail
   f.requests.length = 0;
   assert.equal(await f.api.saveSyncSettings(true), true);
   assert.equal(f.requests.length, 0);
+});
+
+test("setup instructions distinguish optional v1 identity from required v2 headers in both languages", async () => {
+  const f = await fixture();
+  // LinkeDOM 的 select.value 只读，语言选择器由 test-i18n.mjs 单独覆盖。
+  f.el("#ui-language").remove();
+  for (const [locale, optional] of [["zh-CN", /v1 的设备头可选/], ["en", /header is optional on v1/i]]) {
+    await f.setLanguage(locale);
+    f.requests.length = 0;
+    await f.click("#gpt-sync-copy-prompt");
+    const text = f.requests.find(r => r.command === "copyText").text;
+    assert.match(text, optional);
+    assert.match(text, /426 upgrade_required/);
+    assert.match(text, /410 device_deleted/);
+    assert.match(f.api.syncError("sync_upgrade_required"), /X-MAA-Device-Id/);
+  }
 });
 
 test("reset key tells users to update every machine without exposing the saved key", async () => {

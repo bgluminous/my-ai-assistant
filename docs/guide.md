@@ -217,6 +217,18 @@ Choose **Quit** from the tray menu to exit.
   - If the administrator resets the sync key, enter the new key on every device using that sync
     account. Test the connection and select **Done** on each device. The server keeps the account's
     usage history.
+  - Deleting a device permanently stops that ID from syncing with the account. On their next
+    sync, other devices running MAA 2.5.0 remove usage unique to that device and keep shared
+    records. MAA 2.4.0 can keep syncing with the same key. It retains downloaded history and
+    may fetch active usage again after the first deletion. Local totals may differ from the
+    server's. Legacy downloads still accept the shared key. To revoke access with that key,
+    the administrator must also rotate it.
+  - Under **Local collection**, select **Generate new ID** and confirm to start from zero.
+    This clears GPT statistics shared by all local sync profiles, including unsent records,
+    downloaded copies and sync progress. It keeps the old device and history on the server,
+    raw logs, sign-ins, sync settings and usage for other products. Only usage dated after
+    confirmation counts. Records with unknown timestamps are skipped. With no new usage,
+    rescanning or syncing for the first time leaves the count at zero.
 - **Network and audit.** Account queries go to each provider. App updates and default price
   updates come from GitHub. The proxy test uses `inf.xil.to`. Choose the system proxy, a direct
   connection, or a custom HTTP or SOCKS proxy. The audit log records refresh failures, account

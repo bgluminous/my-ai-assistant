@@ -20,6 +20,7 @@ function form() {
 function setResult(kind, text) { fillStatus(el("#gpt-sync-result"), kind, text); }
 export async function loadSyncSettings() {
   ready = false;
+  el("#gpt-sync-reset-device").disabled = true;
   try {
     const c = await invoke("codex_usage_sync_get");
     el("#gpt-sync-url").value = c.serverUrl;
@@ -29,6 +30,9 @@ export async function loadSyncSettings() {
     el("#gpt-sync-use-proxy").checked = c.useProxy !== false;
     el("#gpt-sync-home").value = c.sourceHome;
     el("#gpt-sync-device-name").value = c.deviceName;
+    el("#gpt-sync-device-name").placeholder = c.defaultDeviceName || "";
+    el("#gpt-sync-device-id").textContent = c.deviceId;
+    el("#gpt-sync-reset-device").disabled = busy || !c.deviceId;
     savedForm = JSON.stringify(form());
     ready = true;
     await refreshSyncStatus();
@@ -48,10 +52,12 @@ async function action(task) {
   if (busy) return;
   busy = true;
   el("#gpt-sync-test").disabled = true;
+  el("#gpt-sync-reset-device").disabled = true;
   try { await task(); } catch (error) { setResult("bad", () => syncError(error)); }
   finally {
     busy = false;
     el("#gpt-sync-test").disabled = false;
+    el("#gpt-sync-reset-device").disabled = !ready || !el("#gpt-sync-device-id").textContent;
     await refreshSyncStatus();
   }
 }
@@ -184,9 +190,26 @@ export function initTraySyncStatus() {
   });
 }
 
-export function initSyncSettings() {
+export function initSyncSettings(confirmDialog) {
   initUsageSyncStatus();
   mountSyncProgress(el("#gpt-sync-progress"), { showDisabled: true });
+  el("#gpt-sync-reset-device").addEventListener("click", () => action(async () => {
+    const id = el("#gpt-sync-device-id");
+    const deviceId = id.textContent;
+    if (!ready || !deviceId) return;
+    const ok = await confirmDialog({
+      title: translate("usageSync.resetTitle"),
+      body: translate("usageSync.resetBody", deviceId),
+      confirmText: translate("usageSync.resetConfirm"),
+      danger: true,
+      focusCancel: true,
+    });
+    if (!ok || id.textContent !== deviceId) return;
+    const next = await invoke("codex_usage_reset_device", { deviceId });
+    id.textContent = next.deviceId;
+    el("#gpt-sync-device-name").placeholder = next.name;
+    toast("ok", () => translate("usageSync.resetDone"), { key: "gpt-sync-reset" });
+  }));
   el("#gpt-sync-copy-prompt").addEventListener("click", async () => {
     try {
       await copyText(translate("sync.setupServerPrompt"));

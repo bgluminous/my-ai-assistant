@@ -11,7 +11,7 @@ use crate::{
 };
 use crate::codex::performance::{Sample, SourcedSample, Stream as PerformanceStream};
 use serde::{Deserialize, Serialize};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{atomic::{AtomicBool, Ordering}, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
@@ -79,11 +79,14 @@ pub fn current() -> Result<SyncConfig> {
     settings::ensure_loaded()?;
     settings::read(|s| s.codex_usage_sync.clone())
 }
+fn default_device_name(id: &str) -> String {
+    format!("MAA-{}-{}", std::env::consts::OS, &id[..8])
+}
 fn device(cfg: &SyncConfig) -> Result<Device> {
     store::with_store(|s| {
         let id = s.device_id()?;
         let name = if cfg.device_name.trim().is_empty() {
-            format!("MAA-{}-{}", std::env::consts::OS, &id[..8])
+            default_device_name(&id)
         } else {
             cfg.device_name.clone()
         };
@@ -163,16 +166,18 @@ pub struct ConfigView {
     source_home: String,
     device_id: String,
     device_name: String,
+    default_device_name: String,
 }
 fn config_view(cfg: &SyncConfig) -> Result<ConfigView> {
-    let d = device(cfg)?;
+    let id = store::with_store(|s| s.device_id())?;
     Ok(ConfigView {
         server_url: cfg.server_url.clone(),
         has_key: !cfg.sealed_key.is_empty(),
         use_proxy: cfg.use_proxy,
         source_home: cfg.source_home.clone(),
-        device_id: d.device_id,
-        device_name: d.name,
+        default_device_name: default_device_name(&id),
+        device_id: id,
+        device_name: cfg.device_name.clone(),
     })
 }
 
@@ -299,6 +304,16 @@ impl Runtime {
         self.progress = None;
         self.running_store = None;
     }
+    fn clear_failures(&mut self) {
+        self.error = None;
+        self.failures = 0;
+        self.paused = false;
+        self.next = None;
+    }
+    fn reset_sync_state(&mut self) {
+        self.invalidate();
+        self.clear_failures();
+    }
     fn join(&self) -> Option<RoundReceiver> {
         self.active
             .as_ref()
@@ -358,17 +373,14 @@ impl Runtime {
             p.finished_at = Some(chrono::Utc::now().timestamp_millis());
         }
         match result {
-            Ok(()) => {
-                self.error = None;
-                self.failures = 0;
-                self.paused = false;
-                self.next = None;
-            }
+            Ok(()) => self.clear_failures(),
             Err(e) => {
                 self.paused = matches!(
                     e.as_str(),
                     "sync_unauthorized"
                         | "sync_forbidden"
+                        | "sync_device_deleted"
+                        | "sync_upgrade_required"
                         | "sync_protocol_version"
                         | "sync_protocol_invalid"
                         | "sync_invalid_record"
@@ -416,11 +428,7 @@ pub fn update_configuration<T>(update: impl FnOnce() -> Result<T>) -> Result<T> 
     let mut r = runtime().lock().map_err(|_| "sync_lock_failed")?;
     let result = update();
     // settings::mutate 写盘失败时内存可能已变化，因此错误分支也必须作废旧请求。
-    r.invalidate();
-    r.error = None;
-    r.paused = false;
-    r.failures = 0;
-    r.next = None;
+    r.reset_sync_state();
     result
 }
 pub fn configuration_changed(app: &AppHandle) {
@@ -511,6 +519,26 @@ pub fn codex_usage_sync_get() -> Result<ConfigView> {
     config_view(&current()?)
 }
 #[tauri::command]
+pub fn codex_usage_reset_device(app: AppHandle, device_id: String) -> Result<Device> {
+    let _operation = crate::operations::begin()?;
+    let now = chrono::Utc::now().timestamp_millis();
+    let next = {
+        // 与所有写回共用 generation 锁；提交成功才使旧请求失效。
+        let _guard = configuration_gate().lock().map_err(|_| "sync_lock_failed")?;
+        let mut r = runtime().lock().map_err(|_| "sync_lock_failed")?;
+        let id = store::with_store(|s| s.reset_device(&device_id, now))?;
+        r.reset_sync_state();
+        id
+    };
+    audit::log("codex_usage_reset_device", "重置本机 GPT 设备 ID 和历史统计".into(), None);
+    notify_changed(&app, "reset");
+    emit_status(&app);
+    Ok(Device {
+        name: default_device_name(&next),
+        device_id: next,
+    })
+}
+#[tauri::command]
 pub fn codex_usage_sync_set(app: AppHandle, config: ConfigInput) -> Result<ConfigView> {
     let _operation = crate::operations::begin()?;
     let next = config_from(config, &current()?)?;
@@ -538,7 +566,10 @@ pub struct Handshake {
     pub epoch: String,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted_device_ids: Vec<String>,
 }
+const DEVICE_STATUS: &str = "device-status-v2";
 const SERVICE_TIERS: &str = "service-tiers-v1";
 const SERVICE_TIER_SAMPLES: &str = "service-tier-samples-v1";
 impl TierStream {
@@ -551,9 +582,23 @@ impl TierStream {
 }
 const EXCLUDE_DEVICE_RECORDS: &str = "exclude-device-records-v1";
 impl Handshake {
+    fn can_filter(&self) -> bool {
+        self.capabilities.iter().any(|c| c == EXCLUDE_DEVICE_RECORDS)
+    }
+
+    fn supports_deletion(&self) -> bool {
+        self.capabilities.iter().any(|c| c == DEVICE_STATUS)
+    }
+
     fn validate(&self) -> Result<()> {
         if self.protocol_version != 1 {
             return Err("sync_protocol_version".into());
+        }
+        if !self.deleted_device_ids.is_empty() && !self.supports_deletion() {
+            return Err("sync_protocol_invalid".into());
+        }
+        for id in &self.deleted_device_ids {
+            Device { device_id: id.clone(), name: "device".into() }.validate()?;
         }
         if [&self.space_id, &self.epoch]
             .iter()
@@ -675,9 +720,11 @@ struct HttpTransport {
     client: reqwest::Client,
     base: String,
     key: String,
+    device_id: String,
+    use_v2: AtomicBool,
 }
 impl HttpTransport {
-    fn new(cfg: &SyncConfig) -> Result<Self> {
+    fn new(cfg: &SyncConfig, device_id: String) -> Result<Self> {
         let base = normalize_url(&cfg.server_url)?;
         if base.is_empty() {
             return Err("sync_not_configured".into());
@@ -688,6 +735,8 @@ impl HttpTransport {
             client: builder.build().map_err(|_| "sync_network")?,
             base,
             key,
+            device_id,
+            use_v2: AtomicBool::new(false),
         })
     }
     fn client_builder(
@@ -710,10 +759,12 @@ impl HttpTransport {
         })
     }
     fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
-        // v1 的记录语义与内容哈希必须兼容；改变字段、计数口径或删除语义需使用新协议路径。
+        // 先由旧入口协商，支持删除的服务端改走 v2。被拒绝时绝不降级重试。
+        let version = if self.use_v2.load(Ordering::Relaxed) { "v2" } else { "v1" };
         self.client
-            .request(method, format!("{}/api/v1/codex-usage/{path}", self.base))
+            .request(method, format!("{}/api/{version}/codex-usage/{path}", self.base))
             .bearer_auth(&self.key)
+            .header("X-MAA-Device-Id", &self.device_id)
             .header("Accept", "application/json")
     }
     fn stream_page(
@@ -747,6 +798,8 @@ impl HttpTransport {
                 401 => "sync_unauthorized",
                 403 => "sync_forbidden",
                 409 => "sync_reset_required",
+                410 => "sync_device_deleted",
+                426 => "sync_upgrade_required",
                 429 => "sync_rate_limited",
                 500..=599 => "sync_server",
                 _ => "sync_protocol_invalid",
@@ -770,8 +823,9 @@ impl HttpTransport {
 }
 impl Transport for HttpTransport {
     async fn handshake(&self) -> Result<Handshake> {
-        self.response(self.request(reqwest::Method::GET, "handshake"))
-            .await
+        let h: Handshake = self.response(self.request(reqwest::Method::GET, "handshake")).await?;
+        self.use_v2.store(h.supports_deletion(), Ordering::Relaxed);
+        Ok(h)
     }
     async fn push(&self, payload: &Push) -> Result<Acknowledged> {
         self.response(self.request(reqwest::Method::POST, "push").json(payload))
@@ -867,8 +921,11 @@ async fn exchange_progress<T: Transport>(
     progress(ExchangeProgress::Connecting)?;
     let h = transport.handshake().await?;
     h.validate()?;
+    if h.deleted_device_ids.contains(&device.device_id) {
+        return Err("sync_device_deleted".into());
+    }
     db(DbAction::Prepare(h.clone()))?;
-    let can_filter = h.capabilities.iter().any(|c| c == EXCLUDE_DEVICE_RECORDS);
+    let can_filter = h.can_filter();
     let DbReply::DownloadState {
         cursor,
         exclude_self_ready,
@@ -882,16 +939,7 @@ async fn exchange_progress<T: Transport>(
     }
     if can_filter && (!exclude_self_ready || cursor.is_none()) {
         // 先恢复历史，再上传本轮新记录；恢复中断时持久模式仍是完整下载。
-        download_pages(
-            transport,
-            &h,
-            None,
-            true,
-            &mut db,
-            progress,
-            &mut downloaded,
-        )
-        .await?;
+        download_pages(transport, &h, None, &mut db, progress, &mut downloaded).await?;
     }
     let mut sent_metadata = false;
     let mut uploaded = 0;
@@ -955,22 +1003,13 @@ async fn exchange_progress<T: Transport>(
         })?;
         sent_metadata = true;
     }
-    download_pages(
-        transport,
-        &h,
-        can_filter.then_some(device.device_id.as_str()),
-        can_filter,
-        &mut db,
-        progress,
-        &mut downloaded,
-    )
-    .await?;
+    download_pages(transport, &h, Some(&device.device_id), &mut db, progress, &mut downloaded).await?;
     if h.capabilities.iter().any(|c| c == SERVICE_TIERS) {
-        exchange_tiers(transport, &h, TierStream::Legacy, &device.device_id, &mut db, progress)
-            .await?;
-        if h.capabilities.iter().any(|c| c == SERVICE_TIER_SAMPLES) {
-            exchange_tiers(transport, &h, TierStream::Sampling, &device.device_id, &mut db, progress)
-                .await?;
+        for stream in [TierStream::Legacy, TierStream::Sampling] {
+            if stream == TierStream::Sampling && !h.capabilities.iter().any(|c| c == SERVICE_TIER_SAMPLES) {
+                continue;
+            }
+            exchange_tiers(transport, &h, stream, &device.device_id, &mut db, progress, &mut downloaded).await?;
         }
     }
     for stream in PerformanceStream::ALL {
@@ -993,6 +1032,7 @@ async fn exchange_tiers<T: Transport>(
     device: &str,
     db: &mut impl FnMut(DbAction) -> Result<DbReply>,
     progress: &mut impl FnMut(ExchangeProgress) -> Result<()>,
+    downloaded: &mut (usize, usize),
 ) -> Result<()> {
     let check = |batch: &TierBatch| {
         if batch.space_id == h.space_id && batch.epoch == h.epoch {
@@ -1044,6 +1084,8 @@ async fn exchange_tiers<T: Transport>(
     if let Some(c) = &cursor {
         seen.insert(c.clone());
     }
+    // 同一条档位流的所有分页共享上界，补读一次就覆盖了本轮可能先到的档位。
+    let mut usage_caught_up = false;
     loop {
         let page = transport.tier_changes(h, stream, cursor.as_deref()).await?;
         check(&page.batch)?;
@@ -1051,23 +1093,27 @@ async fn exchange_tiers<T: Transport>(
             || page.next_cursor.is_empty()
             || page.next_cursor.len() > 4096
             || (page.has_more
-                && (page.batch.tiers.is_empty() || !seen.insert(page.next_cursor.clone())))
+                && ((!h.supports_deletion() && page.batch.tiers.is_empty()) || !seen.insert(page.next_cursor.clone())))
         {
             return Err("sync_protocol_invalid".into());
         }
-        let received = page.batch.tiers.len();
+        let returned = page.batch.tiers.len();
         cursor = Some(page.next_cursor.clone());
-        db(DbAction::TierPage(
-            stream,
-            page.batch.tiers,
-            page.next_cursor,
-        ))?;
-        counts.saved(received, 0, false, page.has_more, page.metrics);
+        let more = page.has_more;
+        let metrics = page.metrics;
+        let mut result = db(DbAction::TierPage(stream, page, usage_caught_up))?;
+        if let DbReply::NeedUsage(page) = result {
+            download_pages(transport, h, Some(device), db, progress, downloaded).await?;
+            usage_caught_up = true;
+            result = db(DbAction::TierPage(stream, page, usage_caught_up))?;
+        }
+        let DbReply::Count(received) = result else { return Err("sync_protocol_invalid".into()) };
+        counts.saved(received, 0, h.supports_deletion() || received < returned, more, metrics);
         progress(ExchangeProgress::StreamDownload {
             stream: channel,
             counts,
         })?;
-        if !page.has_more {
+        if !more {
             return Ok(());
         }
     }
@@ -1135,18 +1181,18 @@ async fn exchange_performance<T: Transport>(
             || page.next_cursor.is_empty()
             || page.next_cursor.len() > 4096
             || (page.has_more
-                && (page.batch.samples.is_empty() || !seen.insert(page.next_cursor.clone())))
+                && ((!h.supports_deletion() && page.batch.samples.is_empty()) || !seen.insert(page.next_cursor.clone())))
         {
             return Err("sync_protocol_invalid".into());
         }
-        let received = page.batch.samples.len();
+        let returned = page.batch.samples.len();
         cursor = Some(page.next_cursor.clone());
-        db(DbAction::PerformancePage(
+        let DbReply::Count(received) = db(DbAction::PerformancePage(
             stream,
             page.batch.samples,
             page.next_cursor,
-        ))?;
-        counts.saved(received, 0, false, page.has_more, page.metrics);
+        ))? else { return Err("sync_protocol_invalid".into()) };
+        counts.saved(received, 0, h.supports_deletion() || received < returned, page.has_more, page.metrics);
         progress(ExchangeProgress::StreamDownload {
             stream: channel,
             counts,
@@ -1161,12 +1207,13 @@ async fn exchange_performance<T: Transport>(
 async fn download_pages<T: Transport>(
     transport: &T,
     h: &Handshake,
-    exclude_device_id: Option<&str>,
-    can_filter: bool,
+    local_device: Option<&str>,
     db: &mut impl FnMut(DbAction) -> Result<DbReply>,
     progress: &mut impl FnMut(ExchangeProgress) -> Result<()>,
     downloaded: &mut (usize, usize),
 ) -> Result<()> {
+    let can_filter = h.can_filter();
+    let exclude_device_id = local_device.filter(|_| can_filter);
     let mut counts = DownloadProgress::default();
     progress(ExchangeProgress::Downloading {
         records: downloaded.0,
@@ -1192,7 +1239,7 @@ async fn download_pages<T: Transport>(
             || page.next_cursor.is_empty()
             || page.next_cursor.len() > 4096
             || (page.has_more
-                && ((exclude_device_id.is_none()
+                && ((!h.supports_deletion() && exclude_device_id.is_none()
                     && page.records.is_empty()
                     && page.devices.is_empty())
                     || !seen.insert(page.next_cursor.clone())))
@@ -1201,14 +1248,15 @@ async fn download_pages<T: Transport>(
         }
         cursor = Some(page.next_cursor.clone());
         let more = page.has_more;
-        let count = page.records.len();
+        let returned = page.records.len();
         let devices = page.devices.len();
         let metrics = page.metrics;
-        db(DbAction::Page(
+        let DbReply::Count(count) = db(DbAction::Page(
             page,
             exclude_device_id.is_some() || (can_filter && !more),
-        ))?;
-        counts.saved(count, devices, exclude_device_id.is_some(), more, metrics);
+        ))? else { return Err("sync_protocol_invalid".into()) };
+        let filtered = exclude_device_id.is_some() || h.supports_deletion() || count < returned;
+        counts.saved(count, devices, filtered, more, metrics);
         downloaded.0 += count;
         downloaded.1 += 1;
         progress(ExchangeProgress::Downloading {
@@ -1265,13 +1313,14 @@ pub enum DbAction {
     PendingTiers(TierStream),
     AckTiers(TierStream, Vec<TierFact>),
     TierCursor(TierStream),
-    TierPage(TierStream, Vec<TierFact>, String),
+    TierPage(TierStream, TierPage, bool),
     Finish,
 }
 pub enum DbReply {
     Done,
     Pending(Vec<WireRecord>),
     Tiers(Vec<TierFact>, usize),
+    NeedUsage(TierPage),
     Performance(Vec<Sample>, usize),
     StreamCursor(Option<String>),
     Count(usize),
@@ -1282,7 +1331,10 @@ pub enum DbReply {
 }
 pub fn apply_action(s: &mut store::Store, profile: &str, action: DbAction) -> Result<DbReply> {
     match action {
-        DbAction::Prepare(h) => s.prepare_profile(profile, &h.space_id, &h.epoch)?,
+        DbAction::Prepare(h) => {
+            s.prepare_profile(profile, &h.space_id, &h.epoch)?;
+            s.remove_remote_devices(profile, &h.deleted_device_ids)?;
+        }
         DbAction::Reset => s.reset_sync(profile)?,
         DbAction::ResetDownload => s.reset_download(profile)?,
         DbAction::Pending => return Ok(DbReply::Pending(s.pending(profile)?)),
@@ -1295,13 +1347,13 @@ pub fn apply_action(s: &mut store::Store, profile: &str, action: DbAction) -> Re
             })
         }
         DbAction::Page(p, exclude_self_ready) => {
-            s.apply_sync_page(
+            return s.apply_sync_page(
                 profile,
                 &p.records,
                 &p.devices,
                 &p.next_cursor,
                 exclude_self_ready,
-            )?;
+            ).map(DbReply::Count);
         }
         DbAction::PendingPerformance(stream) => {
             let batch = s.pending_performance(stream, profile)?;
@@ -1316,7 +1368,9 @@ pub fn apply_action(s: &mut store::Store, profile: &str, action: DbAction) -> Re
         DbAction::PerformanceCursor(stream) => {
             return Ok(DbReply::StreamCursor(s.performance_cursor(stream, profile)?))
         }
-        DbAction::PerformancePage(stream, samples, cursor) => s.apply_performance(stream, profile, &samples, &cursor)?,
+        DbAction::PerformancePage(stream, samples, cursor) => {
+            return s.apply_performance(stream, profile, &samples, &cursor).map(DbReply::Count);
+        }
         DbAction::PendingTiers(stream) => {
             let batch = s.pending_tiers(profile, stream)?;
             let pending = if batch.len() == MAX_RECORDS {
@@ -1328,7 +1382,12 @@ pub fn apply_action(s: &mut store::Store, profile: &str, action: DbAction) -> Re
         }
         DbAction::AckTiers(stream, facts) => s.acknowledge_tiers(profile, stream, &facts)?,
         DbAction::TierCursor(stream) => return Ok(DbReply::StreamCursor(s.tier_cursor(profile, stream)?)),
-        DbAction::TierPage(stream, facts, cursor) => s.apply_tiers(profile, stream, &facts, &cursor)?,
+        DbAction::TierPage(stream, page, usage_caught_up) => {
+            return Ok(match s.apply_tiers(profile, stream, &page.batch.tiers, &page.next_cursor, usage_caught_up)? {
+                Some(count) => DbReply::Count(count),
+                None => DbReply::NeedUsage(page),
+            });
+        }
         DbAction::Finish => s.finish(profile)?,
     }
     Ok(DbReply::Done)
@@ -1487,8 +1546,8 @@ async fn sync_round(app: &AppHandle, cfg: &SyncConfig, key: RoundKey) -> Result<
         return Ok(());
     }
     report_progress(app, key, |p| p.stage(SyncPhase::Connecting, None))?;
-    let transport = HttpTransport::new(&cfg)?;
     let own = device(&cfg)?;
+    let transport = HttpTransport::new(&cfg, own.device_id.clone())?;
     exchange_recovery_progress(
         &transport,
         &profile,
@@ -1516,7 +1575,7 @@ pub async fn codex_usage_sync_now(
 pub async fn codex_usage_sync_test(config: ConfigInput) -> Result<Handshake> {
     let _operation = crate::operations::begin()?;
     let cfg = config_from(config, &current()?)?;
-    let h = HttpTransport::new(&cfg)?.handshake().await?;
+    let h = HttpTransport::new(&cfg, device(&cfg)?.device_id)?.handshake().await?;
     h.validate()?;
     Ok(h)
 }

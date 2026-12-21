@@ -330,11 +330,11 @@ fn tier_download_is_atomic_scoped_and_never_forwarded() {
         s.prepare_profile("p", "space", "epoch").unwrap();
         let fact = TierFact { record_id: "a".repeat(64), tier: Tier::Fast };
         let invalid = TierFact { record_id: "invalid".into(), tier: Tier::Ultrafast };
-        s.apply_tiers("p", stream, &[], "start").unwrap();
-        assert!(s.apply_tiers("p", stream, &[fact.clone(), invalid], "bad-page").is_err());
+        assert_eq!(s.apply_tiers("p", stream, &[], "start", false).unwrap(), Some(0));
+        assert!(s.apply_tiers("p", stream, &[fact.clone(), invalid], "bad-page", false).is_err());
         assert_eq!(s.tier_cursor("p", stream).unwrap().as_deref(), Some("start"));
         assert!(s.tiers("p").unwrap().is_empty());
-        s.apply_tiers("p", stream, std::slice::from_ref(&fact), "end").unwrap();
+        assert_eq!(s.apply_tiers("p", stream, std::slice::from_ref(&fact), "end", false).unwrap(), Some(1));
         assert!(s.pending_tiers("p", stream).unwrap().is_empty());
         assert!(s.tiers("other-profile").unwrap().is_empty());
         s.prepare_profile("p", "space", "new-epoch").unwrap();
@@ -358,13 +358,16 @@ fn fork_copy_uses_sampled_tier_over_the_other_devices_thread_default() {
         (B.to_owned(), session("fork", Some("parent"), 1000)),
         (B.to_owned(), copy),
     ];
-    store.apply_tiers("p", TierStream::Legacy, &[default], "default").unwrap();
+    assert_eq!(store.apply_tiers("p", TierStream::Legacy, &[default], "default", false).unwrap(), Some(1));
     for (tier, expected_model) in [
         (Tier::Unknown, "gpt-test"),
         (Tier::Ultrafast, "gpt-test-ultrafast"),
     ] {
         let sample = TierFact { record_id: copy_id.clone(), tier };
-        store.apply_tiers("p", TierStream::Sampling, &[sample], tier.as_str()).unwrap();
+        assert_eq!(
+            store.apply_tiers("p", TierStream::Sampling, &[sample], tier.as_str(), false).unwrap(),
+            Some(1)
+        );
         let observations = store.tiers("p").unwrap();
         for selected in [vec![], vec![A.to_owned()], vec![B.to_owned()]] {
             let (groups, _) = group_usage_rows(
@@ -462,7 +465,7 @@ fn check_archived_thread_tier_backfill(unset_first: bool) {
     peer.apply_page("p", &remote, &[device], "usage").unwrap();
     let transfer = |from: &mut Store, to: &mut Store, stream, cursor: &str| {
         let facts = from.pending_tiers("p", stream).unwrap();
-        to.apply_tiers("p", stream, &facts, cursor).unwrap();
+        assert_eq!(to.apply_tiers("p", stream, &facts, cursor, false).unwrap(), Some(facts.len()));
         from.acknowledge_tiers("p", stream, &facts).unwrap();
         facts
     };
@@ -498,15 +501,15 @@ fn check_archived_thread_tier_backfill(unset_first: bool) {
     local.db.execute("INSERT INTO local_tiers VALUES (?1,'unknown')", [id]).unwrap();
     peer.db.execute("INSERT INTO remote_tiers VALUES ('p',?1,'unknown')", [id]).unwrap();
     let legacy = TierFact { record_id: id.clone(), tier: Tier::Unknown };
-    peer.apply_tiers("p", Legacy, std::slice::from_ref(&legacy), "old").unwrap();
+    assert_eq!(peer.apply_tiers("p", Legacy, std::slice::from_ref(&legacy), "old", false).unwrap(), Some(0));
     assert!(local.pending_tiers("p", Legacy).unwrap().is_empty());
 
     sample("ultrafast");
     assert_eq!(local.ingest(scan()).unwrap(), 0);
     let facts = transfer(&mut local, &mut peer, Sampling, "backfill");
     assert_eq!(facts, [TierFact { record_id: id.clone(), tier: Tier::Ultrafast }]);
-    peer.apply_tiers("p", Legacy, &hints, "replayed-default").unwrap();
-    peer.apply_tiers("p", Legacy, &[legacy], "replayed-unknown").unwrap();
+    assert_eq!(peer.apply_tiers("p", Legacy, &hints, "replayed-default", false).unwrap(), Some(hints.len()));
+    assert_eq!(peer.apply_tiers("p", Legacy, &[legacy], "replayed-unknown", false).unwrap(), Some(0));
     transfer(&mut local, &mut peer, Legacy, "legacy-backfill");
     let ultra_cost = cost(&local, "gpt-6.2-astra-ultrafast");
     assert_eq!(ultra_cost, cost(&peer, "gpt-6.2-astra-ultrafast"));
@@ -691,6 +694,167 @@ fn real_logs_are_private_idempotent_and_survive_deletion_and_restart() {
     reopened.reset_sync("p").unwrap();
     assert_eq!(reopened.pending_count("p").unwrap(), 3);
     assert_eq!(reopened.cursor("p").unwrap(), None);
+}
+
+#[test]
+fn new_id_ignores_local_and_remote_history_across_reopen_and_sync_reset() {
+    use crate::codex::performance::{Sample, SourcedSample, Stream};
+    let temp = TempDir::new();
+    let path = temp.0.join("reset.sqlite3");
+    let open = || Store::init(Connection::open(&path).unwrap()).unwrap();
+    let mut s = open();
+    let old = s.device_id().unwrap();
+    let logs = temp.0.join("sessions");
+    std::fs::create_dir_all(&logs).unwrap();
+    let line = |ts: &str| json!({"timestamp":ts, "type":"event_msg", "payload":{
+        "type":"token_count","info":{"last_token_usage":{"input_tokens":12,"cached_input_tokens":2,"output_tokens":3}}
+    }}).to_string();
+    let file = logs.join("usage.jsonl");
+    let history = format!("{}\n{}", json!({"type":"session_meta", "payload":{"id":"reset-test"}}),
+        line("2025-01-01T00:00:00Z"));
+    std::fs::write(&file, &history).unwrap();
+    let collect = || crate::codex::collect_sessions(Some(temp.0.to_string_lossy().into_owned())).0;
+    s.ingest(collect()).unwrap();
+    assert_eq!(s.pending_count("p").unwrap(), 2);
+    s.prepare_profile("p", "s", "e").unwrap();
+    let a = RemoteRecord { device_id: A.into(), item: event("old", 1, 2) };
+    s.apply_page("p", std::slice::from_ref(&a), &[], "before").unwrap();
+    let cutoff = 1_750_000_000_000;
+    let next = s.reset_device(&old, cutoff).unwrap();
+    assert_ne!(old, next);
+    assert_eq!(next.len(), 32);
+    assert!(s.reset_device(&old, cutoff).is_err());
+    drop(s);
+    let mut s = open();
+    assert_eq!(s.device_id().unwrap(), next);
+    assert_eq!(s.cursor("p").unwrap(), None);
+    assert_eq!(s.ingest(collect()).unwrap(), 0);
+    assert!(s.records("p").unwrap().is_empty());
+    s.prepare_profile("p", "s", "e").unwrap();
+    s.reset_sync("p").unwrap();
+    s.apply_page("p", &[a.clone()], &[], "after").unwrap();
+    assert_eq!(s.cursor("p").unwrap().as_deref(), Some("after"));
+    assert!(s.records("p").unwrap().is_empty());
+    let fresh = RemoteRecord { device_id: B.into(), item: event("new", cutoff + 1, 3) };
+    s.apply_page("p", std::slice::from_ref(&fresh), &[], "new").unwrap();
+    let facts = [fresh.item.record_id, a.item.record_id].map(|record_id| TierFact { record_id, tier: Tier::Standard });
+    assert_eq!(s.apply_tiers("p", TierStream::Legacy, &facts, "t", false).unwrap(), None);
+    assert!(s.tier_cursor("p", TierStream::Legacy).unwrap().is_none());
+    assert!(s.tiers("p").unwrap().is_empty());
+    assert_eq!(s.apply_tiers("p", TierStream::Legacy, &facts, "t", true).unwrap(), Some(1));
+    assert_eq!(s.tiers("p").unwrap().len(), 1);
+    let samples = [cutoff, cutoff + 1].map(|timestamp_ms| SourcedSample {
+        device_id: A.into(),
+        sample: Sample { sample_id: "a".repeat(64), timestamp_ms, model: "test".into(),
+            duration_ms: 10, content_tokens: Some(1), tier: Tier::Standard, sampled: true }
+    });
+    for stream in Stream::ALL {
+        s.apply_performance(stream, "p", &samples, "sample").unwrap();
+        assert_eq!(s.performance_samples(stream, "p", &TimeRange::new(None, None, None)).unwrap().len(), 1);
+    }
+    std::fs::write(&file, format!("{history}\n{}",line("2026-01-01T00:00:00Z"))).unwrap();
+    s.ingest(collect()).unwrap();
+    assert_eq!(s.pending_count("p").unwrap(), 1);
+    assert_eq!(s.records("p").unwrap().len(), 2);
+}
+
+#[test]
+fn failed_device_reset_rolls_back_the_id_and_pending_usage() {
+    let mut s = memory();
+    let own = s.device_id().unwrap();
+    let r = event("old", 1, 1);
+    s.db.execute("INSERT INTO local_records VALUES (?1,?2)",
+        params![r.record_id, serde_json::to_string(&r.record).unwrap()]).unwrap();
+    s.db.execute_batch("CREATE TRIGGER stop_reset BEFORE INSERT ON meta WHEN NEW.key='device-reset-ms'
+        BEGIN SELECT RAISE(ABORT,'test'); END;").unwrap();
+    assert!(s.reset_device(&own, 5).is_err());
+    assert_eq!(s.device_id().unwrap(), own);
+    assert_eq!(s.pending_count("p").unwrap(), 1);
+    assert_eq!(s.reset_time().unwrap(), None);
+}
+
+#[test]
+fn remote_device_deletion_keeps_shared_sources_and_does_not_rewind() {
+    use crate::codex::performance::{Sample, SourcedSample, Stream};
+    use crate::session_scan::TimeRange;
+    let mut s = memory();
+    s.prepare_profile("p", "s", "e").unwrap();
+    let devices = [A, B].map(|d| Device { device_id: d.into(), name: "test".into() });
+    let remote = |id: &str, name: &str| RemoteRecord { device_id: id.into(), item: event(name, 1, 1) };
+    s.apply_page("p", &[remote(A, "one"), remote(A, "shared"), remote(B, "shared")], &devices, "cp").unwrap();
+    s.apply_page("q", &[remote(A, "one")], &devices, "other").unwrap();
+    let facts = ["one", "shared"].map(|name| TierFact {
+        record_id: remote(A, name).item.record_id,
+        tier: Tier::Standard,
+    });
+    assert_eq!(s.apply_tiers("p", TierStream::Legacy, &facts, "tiers", false).unwrap(), Some(facts.len()));
+    let samples = [A, B].map(|id| SourcedSample {
+        device_id: id.into(),
+        sample: Sample {
+            sample_id: id.repeat(2), timestamp_ms: 1, model: "test".into(),
+            duration_ms: 5, content_tokens: Some(2), tier: Tier::Standard, sampled: true,
+        },
+    });
+    for stream in Stream::ALL {
+        s.apply_performance(stream, "p", &samples, "samples").unwrap();
+    }
+    for _ in 0..2 {
+        s.remove_remote_devices("p", &[A.to_string()]).unwrap();
+        assert_eq!(s.tiers("p").unwrap().len(), 1);
+        for stream in Stream::ALL {
+            let remaining = s.performance_samples(stream, "p", &TimeRange::new(None, None, None)).unwrap();
+            assert_eq!(remaining.len(), 1);
+            assert_eq!(remaining[0].device_id, B);
+        }
+        assert_eq!(s.records("p").unwrap().len(), 1);
+        assert_eq!(s.records("p").unwrap()[0].0, B);
+        assert_eq!(s.records("q").unwrap().len(), 1);
+        assert_eq!(s.cursor("p").unwrap().as_deref(), Some("cp"));
+        assert!(!s.devices("p", "local").unwrap().iter().any(|d| d.device_id == A));
+    }
+}
+
+#[test]
+fn deleting_devices_only_removes_tiers_that_lose_their_last_source() {
+    for stream in [TierStream::Legacy, TierStream::Sampling] {
+        let mut s = memory();
+        s.prepare_profile("p", "space", "epoch").unwrap();
+        let remote = |id: &str, name: &str| RemoteRecord {
+            device_id: id.into(),
+            item: event(name, 1, 1),
+        };
+        let a = remote(A, "removed");
+        let shared = remote(A, "shared");
+        let later = remote(B, "in-flight");
+        let local = remote(A, "local");
+        s.db.execute(
+            "INSERT INTO local_records VALUES (?1,?2)",
+            params![local.item.record_id, serde_json::to_string(&local.item.record).unwrap()],
+        ).unwrap();
+        s.apply_page("p", &[a.clone(), shared.clone(), remote(B, "shared"), local.clone()], &[], "u1").unwrap();
+        // 同一记录在另一个配置中存在，不应影响当前配置对来源的判断。
+        s.apply_page("q", &[a.clone(), later.clone()], &[], "other").unwrap();
+        let facts = [&a, &shared, &later, &local].map(|r| TierFact {
+            record_id: r.item.record_id.clone(),
+            tier: Tier::Fast,
+        });
+        assert_eq!(s.apply_tiers("p", stream, &facts, "t1", false).unwrap(), Some(facts.len()));
+        assert_eq!(s.apply_tiers("q", stream, &facts[..1], "other-tier", false).unwrap(), Some(1));
+        s.remove_remote_devices("p", &[A.into()]).unwrap();
+        assert_eq!(s.tier_cursor("p", stream).unwrap().as_deref(), Some("t1"));
+        assert_eq!(s.cursor("p").unwrap().as_deref(), Some("u1"));
+        s.apply_page("p", std::slice::from_ref(&later), &[], "u2").unwrap();
+        let tiers = s.tiers("p").unwrap();
+        assert!(!tiers.contains_key(&a.item.record_id));
+        for r in [&shared, &later, &local] {
+            assert_eq!(tiers.get(&r.item.record_id).and_then(|t| t.resolved()), Some(Tier::Fast));
+        }
+        assert!(s.tiers("q").unwrap().contains_key(&a.item.record_id));
+        s.remove_remote_devices("p", &[A.into(), B.into()]).unwrap();
+        let remaining = s.tiers("p").unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert!(remaining.contains_key(&local.item.record_id));
+    }
 }
 
 #[test]

@@ -9,6 +9,8 @@ const errors = {
   sync_auth: "syncErrors.theSyncKeyIsInvalidOrLacks",
   sync_unauthorized: "syncErrors.theSyncKeyIsInvalidOrWas",
   sync_forbidden: "syncErrors.syncAccountDisabledAskTheAdministratorTo",
+  sync_device_deleted: "syncErrors.deviceDeleted",
+  sync_upgrade_required: "syncErrors.upgradeRequired",
   sync_network: "syncErrors.syncServerUnreachableOrRequestTimedOut",
   sync_server: "syncErrors.syncServerTemporarilyUnavailableALaterRefresh",
   sync_rate_limited: "syncErrors.syncRequestsAreRateLimitedALater",

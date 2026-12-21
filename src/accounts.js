@@ -933,9 +933,9 @@ function mapDeleteError(code) {
  * 供其它页面复用的危险操作确认弹窗（如用量统计页删除已删除账户保留的统计数据）。
  * 弹窗正被切换 / 删除流程占用时直接返回 false。
  */
-export async function confirmDialog({ title, body, confirmText, danger = true }) {
+export async function confirmDialog({ title, body, confirmText, danger = true, focusCancel = false }) {
   if (switchModal.phase !== "hidden") return false;
-  const ok = await switchModal.toConfirm({ title, body, confirmText, danger });
+  const ok = await switchModal.toConfirm({ title, body, confirmText, danger, focusCancel });
   switchModal.close();
   return ok;
 }
@@ -1060,7 +1060,7 @@ const switchModal = {
    * select = { label, value, options } 时显示一个下拉选择（如指定已删除账户的套餐档位），
    * 焦点落在下拉框，确认后经 selectValue() 读取。
    */
-  toConfirm({ title, body, confirmText, danger, option, input, select, apiHistory, onConfirm }) {
+  toConfirm({ title, body, confirmText, danger, focusCancel, option, input, select, apiHistory, onConfirm }) {
     return new Promise((resolve) => {
       this.stopAutoClose();
       if (title) el("#switch-modal-title").textContent = title;
@@ -1090,6 +1090,8 @@ const switchModal = {
         field.select();
       } else if (select) {
         el("#switch-modal-select").focus();
+      } else if (focusCancel) {
+        el("#switch-cancel").focus();
       } else {
         ok.focus();
       }

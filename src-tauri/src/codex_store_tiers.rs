@@ -265,13 +265,15 @@ impl Store {
             .map_err(db_err)
     }
 
+    /// None 表示用量快照可能比本页旧。本页和游标都不提交，补读用量后再处理。
     pub fn apply_tiers(
         &mut self,
         profile: &str,
         stream: TierStream,
         facts: &[TierFact],
         cursor: &str,
-    ) -> Result<()> {
+        usage_caught_up: bool,
+    ) -> Result<Option<usize>> {
         if facts.iter().any(|f| {
             f.record_id.len() != 64
                 || !f
@@ -283,16 +285,28 @@ impl Store {
         }
         let (_, remote, _) = stream.tables();
         let sql = format!("INSERT OR IGNORE INTO {remote}(profile,id,tier) VALUES (?1,?2,?3)");
+        let reset = self.reset_time()?.is_some();
+        let mut received = 0;
         let tx = self.db.transaction().map_err(db_err)?;
         for fact in facts {
             if stream == TierStream::Legacy && fact.tier == Tier::Unknown {
                 continue;
             }
+            // 档位没有时间戳。补读后仍找不到对应的用量，才按重置前的历史跳过。
+            if reset && !super::device::has_usage(&tx, profile, &fact.record_id)? {
+                if !usage_caught_up {
+                    tx.rollback().map_err(db_err)?;
+                    return Ok(None);
+                }
+                continue;
+            }
+            received += 1;
             tx.execute(&sql, params![profile, fact.record_id, fact.tier.as_str()])
                 .map_err(db_err)?;
         }
         tx.execute("INSERT INTO meta(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             params![stream.cursor_key(profile),cursor]).map_err(db_err)?;
-        tx.commit().map_err(db_err)
+        tx.commit().map_err(db_err)?;
+        Ok(Some(received))
     }
 }

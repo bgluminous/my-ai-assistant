@@ -1,7 +1,7 @@
 import { bindText, errorCode, languagePreference, setLanguage, translate } from "./i18n.js";
 import { createModal } from "./modal.js";
 import { el, invoke, listen, getNumberUnit, setNumberUnit, fmtTokens, resetError, fillStatus } from "./shared.js";
-import { getRefreshIntervalMinutes, setRefreshInterval, refreshAccounts } from "./accounts.js";
+import { confirmDialog, getRefreshIntervalMinutes, setRefreshInterval, refreshAccounts } from "./accounts.js";
 import { initSyncSettings, loadSyncSettings, saveSyncSettings } from "./usage_sync.js";
 
 // 设置弹窗：
@@ -590,7 +590,7 @@ export function initSettings() {
     } finally { operation.finish(); }
   });
   initSettingsSections();
-  initSyncSettings();
+  initSyncSettings(confirmDialog);
   el("#settings-btn").addEventListener("click", () => {
     if (getSettingsModal().busy) return;
     getSettingsModal().open();

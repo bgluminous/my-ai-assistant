@@ -177,7 +177,9 @@ impl Store {
         profile: &str,
         samples: &[SourcedSample],
         cursor: &str,
-    ) -> Result<()> {
+    ) -> Result<usize> {
+        let since = self.reset_time()?;
+        let mut received = 0;
         let tx = self.db.transaction().map_err(db_err)?;
         let insert_sql =
             stream.sql("INSERT OR IGNORE INTO remote_{stream} VALUES (?1,?2,?3,?4,?5)");
@@ -192,6 +194,10 @@ impl Store {
             {
                 return Err("sync_invalid_record".into());
             }
+            if since.is_some_and(|t| record.sample.timestamp_ms <= t) {
+                continue;
+            }
+            received += 1;
             tx.prepare_cached(&insert_sql)
                 .map_err(db_err)?
                 .execute(params![
@@ -208,7 +214,8 @@ impl Store {
             params![stream.cursor_key(profile), cursor],
         )
         .map_err(db_err)?;
-        tx.commit().map_err(db_err)
+        tx.commit().map_err(db_err)?;
+        Ok(received)
     }
     pub fn performance_samples(
         &self,

@@ -313,6 +313,167 @@ impl Transport for EmptyContinuation {
 }
 
 #[test]
+fn first_sync_after_reset_reports_no_old_downloads_on_both_protocols() {
+    for supports_deletion in [false, true] {
+        let center = Center::new();
+        if supports_deletion {
+            center.info.borrow_mut().capabilities.push(DEVICE_STATUS.into());
+        }
+        let mut s = memory();
+        let mut peer = memory();
+        add(&s, 100);
+        add_range(&peer, 100..120);
+        run(&center, &mut s).unwrap();
+        run(&center, &mut peer).unwrap();
+        let old = s.device_id().unwrap();
+        s.reset_device(&old, 120).unwrap();
+        for _ in 0..2 {
+            let (result, events) = observed(&center, &mut s, apply);
+            result.unwrap();
+            assert_eq!(counts(&events), (0, 0));
+            assert!(s.records("p").unwrap().is_empty());
+            assert_eq!(center.records.borrow().len(), 120);
+        }
+        add_range(&s, 121..122);
+        add_range(&peer, 122..123);
+        run(&center, &mut peer).unwrap();
+        run(&center, &mut s).unwrap();
+        assert_eq!(s.records("p").unwrap().len(), 2);
+        assert_eq!(center.records.borrow().len(), 122);
+    }
+}
+
+#[test]
+fn reset_keeps_tiers_published_between_usage_and_tier_downloads() {
+    use crate::codex::tier::Tier;
+
+    struct ConcurrentUpload {
+        center: Center,
+        stream: TierStream,
+        fresh: RemoteRecord,
+        old: TierFact,
+        interrupt: bool,
+        published: Cell<bool>,
+        reads: Cell<usize>,
+    }
+    impl Transport for ConcurrentUpload {
+        async fn handshake(&self) -> Result<Handshake> {
+            self.center.handshake().await
+        }
+        async fn push(&self, p: &Push) -> Result<Acknowledged> {
+            self.center.push(p).await
+        }
+        async fn changes(&self, h: &Handshake, cursor: Option<&str>, exclude: Option<&str>) -> Result<Page> {
+            if self.published.get() {
+                assert!(cursor.is_some());
+                self.reads.set(self.reads.get() + 1);
+            }
+            self.center.changes(h, cursor, exclude).await
+        }
+        async fn tier_changes(&self, h: &Handshake, stream: TierStream, cursor: Option<&str>) -> Result<TierPage> {
+            let mut tiers = Vec::new();
+            let more = stream == self.stream && cursor.is_none();
+            if more {
+                // 另一台设备在本轮用量上界确定后上传。重试时不重复发布。
+                if !self.published.replace(true) {
+                    self.center.changes.borrow_mut().push(Change::Record(self.fresh.clone()));
+                    *self.center.fail_page.borrow_mut() = self.interrupt;
+                }
+                tiers.push(TierFact { record_id: self.fresh.item.record_id.clone(), tier: Tier::Fast });
+                tiers.push(self.old.clone());
+            } else if stream == self.stream && cursor == Some("next") {
+                tiers.push(TierFact { tier: Tier::Standard, ..self.old.clone() });
+            }
+            Ok(TierPage {
+                batch: TierBatch { space_id: h.space_id.clone(), epoch: h.epoch.clone(), tiers },
+                next_cursor: if more { "next" } else { "end" }.into(),
+                has_more: more,
+                metrics: None,
+            })
+        }
+    }
+
+    for stream in [TierStream::Legacy, TierStream::Sampling] {
+        // 覆盖基础 v1、支持本机过滤的 v1 和 v2，以及补读失败后的重试。
+        for (v2, filter, interrupt) in [(false, false, true), (false, true, false), (true, true, false), (true, true, true)] {
+            let center = if filter { Center::filtering() } else { Center::new() };
+            let mut peer = memory();
+            add(&peer, 1);
+            run(&center, &mut peer).unwrap();
+            let old = TierFact { record_id: peer.records("p").unwrap()[0].1.record_id.clone(), tier: Tier::Fast };
+            add_range(&peer, 11..12);
+            let fresh = RemoteRecord {
+                device_id: peer.device_id().unwrap(),
+                item: peer.pending("p").unwrap().pop().unwrap(),
+            };
+            center.info.borrow_mut().capabilities.extend([SERVICE_TIERS.into(), SERVICE_TIER_SAMPLES.into()]);
+            if v2 {
+                center.info.borrow_mut().capabilities.push(DEVICE_STATUS.into());
+            }
+            let server = ConcurrentUpload {
+                center, stream, fresh, old, interrupt, published: Cell::new(false), reads: Cell::new(0),
+            };
+            let mut s = memory();
+            let old_id = s.device_id().unwrap();
+            let device = Device { device_id: s.reset_device(&old_id, 10).unwrap(), name: "reset".into() };
+            let sync = |s: &mut store::Store| tauri::async_runtime::block_on(
+                exchange(&server, "p", device.clone(), |a| apply(s, a)),
+            );
+            if interrupt {
+                assert_eq!(sync(&mut s).unwrap_err(), "sync_network");
+                assert!(s.tier_cursor("p", stream).unwrap().is_none());
+                assert!(s.records("p").unwrap().is_empty());
+                assert!(s.tiers("p").unwrap().is_empty());
+            }
+            sync(&mut s).unwrap();
+            // 两页旧档位只补读一次。发生过中断时还包括一次失败和一次重试的正常增量。
+            let reads = if interrupt { 3 } else { 1 };
+            assert_eq!(server.reads.get(), reads);
+            assert_eq!(s.tier_cursor("p", stream).unwrap().as_deref(), Some("end"));
+            sync(&mut s).unwrap();
+            assert_eq!(server.reads.get(), reads + 1);
+            assert_eq!(s.records("p").unwrap().len(), 1);
+            let tiers = s.tiers("p").unwrap();
+            assert_eq!(tiers.len(), 1);
+            let tier = tiers[&server.fresh.item.record_id].resolved();
+            assert_eq!(Tier::model("gpt-test", tier), "gpt-test-fast");
+        }
+    }
+}
+
+#[test]
+fn device_deletion_crosses_empty_pages_and_survives_an_interrupted_download() {
+    let center = Center::new();
+    center.info.borrow_mut().capabilities.push(DEVICE_STATUS.into());
+    let mut old = memory();
+    let mut peer = memory();
+    let mut reader = memory();
+    add(&old, 2 * MAX_RECORDS);
+    run(&center, &mut old).unwrap();
+    add(&peer, 1);
+    run(&center, &mut peer).unwrap();
+    let old_id = old.device_id().unwrap();
+    center.info.borrow_mut().deleted_device_ids.push(old_id.clone());
+
+    let sent = center.uploaded_records.get();
+    assert_eq!(run(&center, &mut old).unwrap_err(), "sync_device_deleted");
+    assert_eq!(center.uploaded_records.get(), sent);
+    assert_eq!(old.device_id().unwrap(), old_id);
+    assert_eq!(old.records("p").unwrap().len(), 2 * MAX_RECORDS);
+
+    *center.fail_page.borrow_mut() = true;
+    assert_eq!(run(&center, &mut reader).unwrap_err(), "sync_network");
+    assert!(reader.records("p").unwrap().is_empty());
+    assert!(reader.cursor("p").unwrap().is_some());
+    for _ in 0..2 {
+        run(&center, &mut reader).unwrap();
+        let rows = reader.records("p").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, peer.device_id().unwrap());
+    }
+}
+
+#[test]
 fn empty_pages_require_filtering_and_a_new_cursor() {
     for enabled in [false, true] {
         let transport = EmptyContinuation(if enabled {

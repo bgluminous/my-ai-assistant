@@ -88,6 +88,7 @@ const EVENTS: &[(&str, Level, Category)] = &[
     ("codex_usage_sync_ok", Info, Usage),
     ("codex_usage_sync_failed", Error, Usage),
     ("codex_usage_cache_clear", Info, Usage),
+    ("codex_usage_reset_device", Info, Usage),
     ("usage_events_export", Info, Usage),
     ("usage_data_adopt", Info, Usage),
     ("usage_data_delete", Info, Usage),

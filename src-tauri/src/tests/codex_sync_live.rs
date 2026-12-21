@@ -31,11 +31,11 @@ impl Client {
             device_name: name.into(),
             ..Default::default()
         };
-        let mut http = HttpTransport::new(&cfg).unwrap();
-        // Only this ignored test extends trust; production URL/redirect validation stays active.
-        http.client = trusted_client(ca);
         let db_path = home.join("usage.sqlite3");
         let store = store::Store::init(Connection::open(&db_path).unwrap()).unwrap();
+        let mut http = HttpTransport::new(&cfg, store.device_id().unwrap()).unwrap();
+        // Only this ignored test extends trust; production URL/redirect validation stays active.
+        http.client = trusted_client(ca);
         Self {
             cfg,
             http,
@@ -99,7 +99,7 @@ impl Client {
     }
     fn key(&mut self, key: &str) {
         self.cfg.sealed_key = local_crypto::seal(key).unwrap();
-        self.http = HttpTransport::new(&self.cfg).unwrap();
+        self.http = HttpTransport::new(&self.cfg, self.own().device_id).unwrap();
         self.http.client = trusted_client(&self.ca);
     }
     fn reopen(&mut self) {
@@ -581,6 +581,53 @@ fn live_server_interoperability_service_tiers() {
 }
 
 #[test]
+#[ignore = "Run server-integration.mjs --devices-only with an isolated development database"]
+fn live_server_interoperability_device_reset() {
+    tauri::async_runtime::block_on(async {
+        let (root, ca, harness) = live_environment();
+        let created = harness.create("永久禁用与换号").await;
+        let account = created["account"]["id"].as_str().unwrap();
+        let key = created["key"].as_str().unwrap();
+        let mut a = Client::new(&root, "DeleteA", &harness.base, key, &ca);
+        let mut b = Client::new(&root, "DeleteB", &harness.base, key, &ca);
+        add(&a.store, 2);
+        add(&b.store, 1);
+        a.sync().await.unwrap();
+        b.sync().await.unwrap();
+        assert_eq!(b.rows(None, None).len(), 2);
+        let old = a.own().device_id;
+        harness.admin(reqwest::Method::DELETE,
+            &format!("accounts/{account}/devices/{old}"), None).await;
+        assert_eq!(a.sync().await.unwrap_err(), "sync_device_deleted");
+        b.reopen();
+        b.sync().await.unwrap();
+        assert_eq!(b.rows(None, None).len(), 1);
+        assert!(b.store.devices(&b.profile(), "B").unwrap().iter().all(|d| d.device_id != old));
+        let after = harness.account(account).await;
+        for field in ["sourceCount", "recordCount", "deviceCount"] {
+            assert_eq!(after[field], 1);
+        }
+        let b_old = b.own().device_id;
+        let next = b.store.reset_device(&b_old, 1_700_000_000_000).unwrap();
+        b.key(key);
+        b.reopen();
+        assert_eq!(b.own().device_id, next);
+        assert_eq!(b.sync_counts().await.unwrap(), (0, 0));
+        assert!(b.rows(None, None).is_empty());
+        let stats = harness.account(account).await;
+        assert_eq!(stats["recordCount"], 1);
+        assert_eq!(stats["deviceCount"], 2);
+        write_log(&b, "fresh.jsonl", &log_text("fresh", None, "2026-01-01T00:00:00Z"));
+        b.sync().await.unwrap();
+        b.reopen();
+        b.sync().await.unwrap();
+        assert_eq!(b.rows(None, None).len(), 1);
+        assert_eq!(a.sync().await.unwrap_err(), "sync_device_deleted");
+        println!("PASS: blocked device, offline peer cleanup, zero-history registration and fresh log");
+    });
+}
+
+#[test]
 #[ignore = "Run scripts/codex-sync-tests/server-integration.mjs with an isolated development database"]
 fn live_server_interoperability() {
     tauri::async_runtime::block_on(async {
@@ -621,9 +668,9 @@ fn live_server_interoperability() {
         let mut b = Client::new(&root, "B", &base, key, &ca);
         let mut reader = Client::new(&root, "Reader", &base, key, &ca);
         assert_ne!(a.own().device_id, b.own().device_id);
-        assert!(HttpTransport::new(&SyncConfig::default()).is_err());
+        assert!(HttpTransport::new(&SyncConfig::default(), a.own().device_id).is_err());
         assert_eq!(
-            HttpTransport::new(&a.cfg)
+            HttpTransport::new(&a.cfg, a.own().device_id)
                 .unwrap()
                 .handshake()
                 .await
@@ -731,7 +778,6 @@ fn live_server_interoperability() {
             &transport,
             &identity,
             None,
-            true,
             &mut |action| apply_action(&mut snapshot.store, &profile, action),
             &mut |_| Ok(()),
             &mut (0, 0),
@@ -876,7 +922,7 @@ fn live_server_interoperability() {
         println!("PASS: actual MySQL write failure rolls back device and source registration; retry succeeds");
 
         let mut local_failure = Client::new(&root, "LocalFailure", &base, new_key, &ca);
-        local_failure.store.db.execute_batch("CREATE TRIGGER fail_page BEFORE INSERT ON remote_records BEGIN SELECT RAISE(ABORT,'test'); END;").unwrap();
+        local_failure.store.db.execute_batch("CREATE TRIGGER fail_page BEFORE INSERT ON usage_source BEGIN SELECT RAISE(ABORT,'test'); END;").unwrap();
         assert!(local_failure
             .sync()
             .await

@@ -815,6 +815,13 @@
                 <h4 id="settings-device-title" data-i18n="settings.localCollection"></h4>
                 <label for="gpt-sync-device-name" data-i18n="settings.deviceName"></label>
                 <input id="gpt-sync-device-name" type="text" maxlength="128" />
+                <div class="sync-reset-row">
+                  <div>
+                    <span data-i18n="usageSync.deviceId"></span>
+                    <code id="gpt-sync-device-id" dir="ltr"></code>
+                  </div>
+                  <button id="gpt-sync-reset-device" type="button" class="secondary danger" disabled data-i18n="usageSync.resetDevice"></button>
+                </div>
                 <label for="gpt-sync-home" data-i18n="settings.localCollectionFolderCodexHome"></label>
                 <input id="gpt-sync-home" type="text" spellcheck="false" data-i18n-placeholder="settings.leaveBlankToUseTheEnvironmentSetting" />
               </section>

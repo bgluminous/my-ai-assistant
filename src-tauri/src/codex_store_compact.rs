@@ -50,7 +50,7 @@ pub(crate) const CORE_TABLES: &[(&str, usize)] = &[
     ("remote_records", 4),
     ("acks", 2),
 ];
-const TIER_TABLES: &[(&str, usize)] = &[
+pub(super) const TIER_TABLES: &[(&str, usize)] = &[
     ("local_tiers", 2),
     ("remote_tiers", 3),
     ("tier_acks", 3),
@@ -265,8 +265,7 @@ pub(super) fn receive_records(
     items: &[(String, String)],
     profile: i64,
     device: i64,
-) -> Result<usize> {
-    let mut added = 0;
+) -> Result<()> {
     for batch in items.chunks(125) {
         let values = vec!["(unhex(?),?,0)"; batch.len()].join(",");
         let insert = format!(
@@ -318,13 +317,12 @@ pub(super) fn receive_records(
         }
         let refs = vec!["(?1,?2,?)"; keys.len()].join(",");
         let sql = format!("INSERT OR IGNORE INTO usage_source VALUES {refs}");
-        added += db
-            .prepare_cached(&sql)
+        db.prepare_cached(&sql)
             .map_err(db_err)?
             .execute(params_from_iter([profile, device].into_iter().chain(keys)))
             .map_err(db_err)?;
     }
-    Ok(added)
+    Ok(())
 }
 
 pub(super) const PENDING: &str = "FROM usage_record r INDEXED BY local_records_by_pk WHERE r.local=1 AND NOT EXISTS

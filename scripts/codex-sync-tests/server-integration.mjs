@@ -22,12 +22,15 @@ process.env.TSX_DISABLE_CACHE = "1";
 const { register } = await import(pathToFileURL(requireServer.resolve("tsx/esm/api")).href);
 register();
 await import(pathToFileURL(join(repo, "test/setup.ts")).href);
-const [{ isolatedMysql }, { runMigrations }, { MysqlCodexUsageMapper }, { MysqlCodexUsageAccountMapper }, { syncApp }] = await Promise.all([
+const [{ isolatedMysql }, { runMigrations }, { MysqlCodexUsageMapper }, { MysqlCodexUsageAccountMapper },
+  { syncApp }, { MysqlSyncAuthLimiter }, { DEFAULT_AUTH_LIMIT }] = await Promise.all([
   import(pathToFileURL(join(repo, "test/support/isolated-mysql.ts")).href),
   import(pathToFileURL(join(repo, "src/db/migrate.ts")).href),
   import(pathToFileURL(join(repo, "src/mapper/codex-usage-mapper.ts")).href),
   import(pathToFileURL(join(repo, "src/mapper/codex-usage-account-mapper.ts")).href),
   import(pathToFileURL(join(repo, "test/support/codex-usage-app.ts")).href),
+  import(pathToFileURL(join(repo, "src/mapper/auth-limit-mapper.ts")).href),
+  import(pathToFileURL(join(repo, "src/web/auth-limiter.ts")).href),
 ]);
 
 const safeEnv = { ...process.env, CARGO_PROFILE_DEV_DEBUG: "0", CARGO_PROFILE_TEST_DEBUG: "0" };
@@ -88,7 +91,7 @@ async function startBackend() {
   const accounts = new MysqlCodexUsageAccountMapper(database.pool);
   const previous = process.cwd();
   process.chdir(repo);
-  try { backend = httpServer(syncApp(mapper, accounts)); }
+  try { backend = httpServer(syncApp(mapper, accounts, new MysqlSyncAuthLimiter(database.pool, DEFAULT_AUTH_LIMIT))); }
   finally { process.chdir(previous); }
   await listen(backend);
 }
@@ -232,7 +235,8 @@ try {
     }
     if (!req.url.startsWith("/maa/")) { res.writeHead(404).end(); return; }
     const path = req.url.slice(4);
-    const route = path.split("?")[0];
+    // Keep fault injection identical before and after protocol negotiation.
+    const route = path.split("?")[0].replace(/^\/api\/v2\//, "/api/v1/");
     if ((legacyMode && ["/api/v1/codex-usage/tiers", "/api/v1/codex-usage/performance"].includes(route)) ||
         ((legacyMode || !modelOutputSpeed) && route === "/api/v1/codex-usage/model-output-speed") ||
         ((legacyMode || !tierSamples) && route === "/api/v1/codex-usage/tiers/samples")) {
@@ -246,9 +250,9 @@ try {
     }
     const upstream = httpRequest({ host: "127.0.0.1", port: backend.address().port,
       method: req.method, path, headers: req.headers }, (response) => {
-      const loseUpload = req.method === "POST" && path === dropUploadPath;
+      const loseUpload = req.method === "POST" && route === dropUploadPath;
       const isChanges = req.method === "GET" && route === pageToInterrupt;
-      if ((legacyMode || !tierSamples || !modelOutputSpeed) && path === "/api/v1/codex-usage/handshake" && response.statusCode === 200) {
+      if ((legacyMode || !tierSamples || !modelOutputSpeed) && route === "/api/v1/codex-usage/handshake" && response.statusCode === 200) {
         const chunks = [];
         response.on("data", chunk => chunks.push(chunk));
         response.on("end", () => {
@@ -280,7 +284,9 @@ try {
     req.pipe(upstream);
   }));
   console.log("Running actual MAA Rust sync over HTTPS /maa prefix against the server's HTTP routes and MySQL mappers");
-  const selections = { "--tiers-only": "live_server_interoperability_service_tiers", "--performance-only": "live_server_interoperability_model_performance" };
+  const selections = { "--tiers-only": "live_server_interoperability_service_tiers",
+    "--performance-only": "live_server_interoperability_model_performance",
+    "--devices-only": "live_server_interoperability_device_reset" };
   const test = selections[process.argv[3]] || "live_server_interoperability";
   await processRun(executable, [test, "--ignored", "--nocapture", "--test-threads=1"], {
     stream: true,

@@ -12,6 +12,8 @@ pub(crate) mod migration;
 mod checkpoint;
 #[path = "storage/cache.rs"]
 mod cache;
+#[path = "storage/device.rs"]
+mod device;
 pub(crate) use cache::close_store;
 pub use cache::with_store;
 #[cfg(test)]
@@ -310,10 +312,19 @@ impl Store {
         use crate::codex_sync::StageProgress;
         let total = files.len();
         let device = self.device_id()?;
+        let since = self.reset_time()?;
         let tx = self.db.transaction().map_err(db_err)?;
         let mut added = 0;
-        for (index, (path, file)) in files.into_iter().enumerate() {
+        for (index, (path, mut file)) in files.into_iter().enumerate() {
+            if let Some(t) = since {
+                file.performance.retain(|v| v.sample.timestamp_ms > t);
+                file.rows.retain(|r| r.ts.is_some_and(|v| v.timestamp_millis() > t));
+            }
             performance::archive(&tx, file.performance)?;
+            if since.is_some() && file.rows.is_empty() {
+                report(StageProgress::Files { done: index + 1, total });
+                continue;
+            }
             let id = match file.thread_id {
                 Some(id) => id,
                 None => {
@@ -331,11 +342,16 @@ impl Store {
                     .map_err(db_err)?
                 }
             };
-            let mut records = vec![(Record::Session {
+            // 用量行已在文件入口过滤，会话创建时间需单独判断。
+            let session = Record::Session {
                 session_id: id.clone(),
                 forked_from_id: file.forked_from_id,
                 created_at: file.created.map(|t| t.timestamp_millis()),
-            }, Default::default())];
+            };
+            let mut records = Vec::with_capacity(file.rows.len() + 1);
+            if session.after_reset(since) {
+                records.push((session, Default::default()));
+            }
             let mut occurrences = HashMap::<String, u32>::new();
             for row in file.rows {
                 let numbers = [row.row.input, row.row.cache_read, row.row.output];
@@ -569,10 +585,16 @@ impl Store {
             .validate()?;
         }
         // 内容相同也保留每台设备的来源；记录、设备和游标同一事务提交，失败后可重读本页。
+        let since = self.reset_time()?;
         let tx = self.db.transaction().map_err(db_err)?;
-        let mut added = 0;
+        // 进度按通过重置时间过滤的接收条数统计。重放旧页仍需提交检查点。
+        let mut received = 0;
         let mut by_device = BTreeMap::<&str, Vec<(String, String)>>::new();
         for r in records {
+            if !r.item.record.after_reset(since) {
+                continue;
+            }
+            received += 1;
             if self.compact {
                 by_device.entry(&r.device_id).or_default().push((
                     r.item.record_id.clone(),
@@ -580,23 +602,22 @@ impl Store {
                 ));
                 continue;
             }
-            added += tx
-                .execute(
-                    "INSERT OR IGNORE INTO remote_records VALUES (?1,?2,?3,?4)",
-                    params![
-                        profile,
-                        r.device_id,
-                        r.item.record_id,
-                        serde_json::to_string(&r.item.record).map_err(json_err)?
-                    ],
-                )
-                .map_err(db_err)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO remote_records VALUES (?1,?2,?3,?4)",
+                params![
+                    profile,
+                    r.device_id,
+                    r.item.record_id,
+                    serde_json::to_string(&r.item.record).map_err(json_err)?
+                ],
+            )
+            .map_err(db_err)?;
         }
         if !by_device.is_empty() {
             let pk = compact::intern(&tx, false, profile)?;
             for (device, batch) in by_device {
                 let dk = compact::intern(&tx, true, device)?;
-                added += compact::receive_records(&tx, &batch, pk, dk)?;
+                compact::receive_records(&tx, &batch, pk, dk)?;
             }
         }
         for d in devices {
@@ -609,7 +630,7 @@ impl Store {
         .map_err(db_err)?;
         save_download_mode(&tx, profile, exclude_self_ready)?;
         tx.commit().map_err(db_err)?;
-        Ok(added)
+        Ok(received)
     }
     pub fn records(&self, profile: &str) -> Result<Vec<(String, WireRecord)>> {
         let own = self.device_id()?;
