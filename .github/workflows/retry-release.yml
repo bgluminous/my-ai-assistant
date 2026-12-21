@@ -1,0 +1,76 @@
+# 未分配到 runner 时，原作业连第一步都无法执行。改由默认分支在 Release 结束后检查。
+name: Retry unassigned release build
+
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+jobs:
+  retry:
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt == 1 &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      (github.event.workflow_run.event == 'workflow_dispatch' ||
+       (github.event.workflow_run.event == 'push' && startsWith(github.event.workflow_run.head_branch, 'Release-')))
+    concurrency:
+      group: retry-release-${{ github.event.workflow_run.id }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      # 不检出触发分支，也不下载其产物。只向当前仓库请求重跑指定作业和它的下游。
+      - name: Retry unassigned build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_RUN_ID: ${{ github.event.workflow_run.id }}
+        shell: python
+        run: |
+          import json
+          import os
+          import subprocess
+
+          repo = os.environ['GITHUB_REPOSITORY']
+          run = f"actions/runs/{int(os.environ['RELEASE_RUN_ID'])}"
+
+          def api(path, method='GET'):
+              result = subprocess.run(['gh', 'api', '--method', method, f'repos/{repo}/{path}'],
+                                      check=True, stdout=subprocess.PIPE, timeout=30)
+              if method == 'GET':
+                  return json.loads(result.stdout)
+
+          def retry():
+              data = api(f'{run}/attempts/1/jobs?per_page=100')
+              jobs = data['jobs']
+              blocked = [j for j in jobs if j['conclusion'] not in ('success', 'skipped')]
+              if len(jobs) != data['total_count'] or len(blocked) != 1:
+                  return 'Retry requires a complete job list with exactly one unsuccessful job.'
+              job = blocked[0]
+              if job['name'] not in ('Build macos-arm64', 'Build windows-x64', 'Build linux-x64'):
+                  return 'Only platform builds qualify for a retry.'
+              if job['conclusion'] not in ('cancelled', 'failure'):
+                  return 'Only failed or cancelled builds qualify for a retry.'
+              if job['runner_id'] or job.get('runner_name') or job['steps']:
+                  return 'The build already acquired a runner.'
+
+              check_id = int(job['check_run_url'].rsplit('/', 1)[1])
+              annotations = api(f'check-runs/{check_id}/annotations')
+              reason = 'The job was not acquired by Runner of type hosted'
+              if not any(a['annotation_level'] == 'failure' and a['message'].startswith(reason)
+                         for a in annotations):
+                  return 'GitHub did not report a runner allocation failure.'
+
+              # 手动重跑、重复事件或重试请求响应丢失时，以原运行的最新状态为准。
+              latest = api(run)
+              if (latest['path'] != '.github/workflows/release.yml' or latest['run_attempt'] != 1
+                      or latest['status'] != 'completed' or latest['conclusion'] != 'failure'):
+                  return 'The latest run does not match the failed first attempt of Release.'
+              api(f"actions/jobs/{job['id']}/rerun", 'POST')
+              return f"Requested one retry for {job['name']} (job {job['id']})."
+
+          print(retry())

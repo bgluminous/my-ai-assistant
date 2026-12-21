@@ -3,11 +3,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 PLATFORMS = ['windows-x64', 'macos-arm64', 'linux-x64']
@@ -237,13 +239,75 @@ exit 1
             self.assertEqual(body, dict(version=self.version, changelog=self.changelog, forceUpdate=False,
                                        extra={'updater': {'manifestUrl': manifest}}))
 
-    def workflow_step(self, name):
-        workflow = (ROOT / '.github/workflows/release.yml').read_text(encoding='utf-8')
+    def workflow_step(self, name, filename='release.yml'):
+        workflow = (ROOT / '.github/workflows' / filename).read_text(encoding='utf-8')
         step = workflow.split('      - name: ' + name + '\n', 1)[1].split('\n      - ', 1)[0]
         command = step.split('        run: ', 1)[1]
         if command.startswith('|\n'):
             return '\n'.join(line[10:] for line in command[2:].splitlines() if line.strip()) + '\n'
         return command.splitlines()[0] + '\n'
+
+    def run_retry(self, *, job=None, other='success', latest=None, annotations=None):
+        # Reproduce a hosted runner allocation failure without invoking the real GitHub CLI.
+        build = dict(name='Build macos-arm64', id=42, conclusion='cancelled', runner_id=0,
+                     steps=[], check_run_url='https://api.github.com/repos/example/project/check-runs/73')
+        build.update(job or {})
+        jobs = [dict(name='Check version and create draft release', conclusion='success'),
+                build, dict(name='Build windows-x64', conclusion=other),
+                dict(name='Build linux-x64', conclusion='success'),
+                dict(name='Publish release', conclusion='skipped')]
+        current = dict(path='.github/workflows/release.yml', run_attempt=1, status='completed', conclusion='failure')
+        current.update(latest or {})
+        if annotations is None:
+            annotations = [dict(annotation_level='failure', message=(
+                'The job was not acquired by Runner of type hosted even after multiple attempts'))]
+        responses = {
+            'actions/runs/17/attempts/1/jobs?per_page=100': dict(total_count=len(jobs), jobs=jobs),
+            'check-runs/73/annotations': annotations,
+            'actions/runs/17': current,
+        }
+        posts = []
+
+        def gh(args, **kwargs):
+            self.assertEqual(args[:3], ['gh', 'api', '--method'])
+            method, url = args[3:]
+            self.assertTrue(url.startswith('repos/example/project/'))
+            path = url.removeprefix('repos/example/project/')
+            if method == 'POST':
+                posts.append(path)
+                return subprocess.CompletedProcess(args, 0)
+            self.assertEqual(method, 'GET')
+            return subprocess.CompletedProcess(args, 0, stdout=json.dumps(responses[path]).encode())
+
+        self.write('retry.py', self.workflow_step('Retry unassigned build', 'retry-release.yml'))
+        with patch.dict(os.environ, GITHUB_REPOSITORY='example/project', RELEASE_RUN_ID='17'), \
+                patch('subprocess.run', side_effect=gh), patch('builtins.print'):
+            runpy.run_path(str(self.work / 'retry.py'))
+        return posts
+
+    def test_unassigned_runner_retries_only_the_affected_build_once(self):
+        self.assertEqual(self.run_retry(), ['actions/jobs/42/rerun'])
+
+    def test_retry_skips_cancellation_real_failures_and_other_jobs(self):
+        for case in [
+            dict(annotations=[]),
+            dict(annotations=[dict(annotation_level='notice', message='Due to capacity constraints')]),
+            dict(annotations=[dict(annotation_level='failure', message='The operation was canceled.')]),
+            dict(job=dict(runner_id=123)),
+            dict(job=dict(runner_name='GitHub Actions 123')),
+            dict(job=dict(conclusion='failure', steps=[dict(name='Build macOS release')])),
+            dict(job=dict(name='Publish release')),
+            dict(other='failure'),
+            dict(other='cancelled'),
+        ]:
+            with self.subTest(case=case):
+                self.assertEqual(self.run_retry(**case), [])
+
+    def test_retry_skips_stale_attempts_and_other_workflows(self):
+        for latest in [dict(run_attempt=2), dict(status='in_progress'), dict(conclusion='cancelled'),
+                       dict(path='.github/workflows/other.yml')]:
+            with self.subTest(latest=latest):
+                self.assertEqual(self.run_retry(latest=latest), [])
 
     def write_workflow_notes(self, previous='v1.4.0'):
         # The reviewed file is the only source of product changes, even on first release.
