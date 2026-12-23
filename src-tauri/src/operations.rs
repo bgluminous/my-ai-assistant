@@ -69,6 +69,10 @@ pub fn paused() -> bool { GATE.state.lock().map(|g| g.paused).unwrap_or(true) }
 
 /// 更新、代理与备份导出是恢复入口；不开放通用的 updater 插件 IPC 权限。
 pub fn rejection(command: &str) -> Option<&'static str> {
+    // 更新等待已有后台操作结束期间，也允许用户中止长时间的只读搜索。
+    if command == "client_scan_cancel" {
+        return None;
+    }
     if storage_required() {
         return storage_rejection(command);
     }

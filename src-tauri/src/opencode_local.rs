@@ -13,6 +13,12 @@ use std::{
 #[cfg(test)]
 use std::sync::Mutex;
 
+#[cfg(windows)]
+use crate::client_scan::Program;
+#[cfg(windows)]
+#[path = "opencode_windows.rs"]
+pub(crate) mod windows;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenCodeClientConfig {
@@ -32,30 +38,61 @@ pub(crate) fn config() -> OpenCodeClientConfig {
 
 pub(crate) fn standalone_cli() -> Result<Option<PathBuf>, String> {
     let cfg = config();
-    let desktop=desktop_executable().ok().flatten();
-    let known_desktops=desktop_candidates();
-    let bundled=desktop.as_ref().and_then(|app|bundled_cli(app));
-    for path in crate::local_client::cli_candidates("opencode", &cfg.exe_path) {
-        if desktop.as_ref().is_some_and(|app|crate::local_client::same_path(app,&path))
-            || known_desktops.iter().any(|app|crate::local_client::same_path(app,&path)) {
-            if !cfg.exe_path.is_empty() {return Err("opencode_gui_is_not_cli".into());}
+    let candidates = desktop_candidates();
+    let desktop = find_desktop(&cfg, &candidates).ok().flatten();
+    find_cli(&cfg.exe_path, desktop.as_deref(), &candidates)
+}
+
+fn find_cli(
+    configured: &str,
+    desktop: Option<&std::path::Path>,
+    candidates: &[PathBuf],
+) -> Result<Option<PathBuf>, String> {
+    use crate::local_client::same_path;
+    let bundled = desktop.and_then(bundled_cli);
+    for path in crate::local_client::cli_candidates("opencode", configured) {
+        if cfg!(windows) && !path.extension().is_some_and(|s| s.eq_ignore_ascii_case("exe")) {
             continue;
         }
-        if cfg.exe_path.is_empty() && bundled.as_ref().is_some_and(|exe|crate::local_client::same_path(exe,&path)) {continue;}
-        if cfg!(windows) && !path.extension().is_some_and(|s|s.eq_ignore_ascii_case("exe")) {continue;}
+        #[cfg(windows)]
+        let reserved = windows::classify(&path, candidates) != Program::Standalone;
+        #[cfg(not(windows))]
+        let reserved = candidates.iter().any(|app| same_path(app, &path));
+        if reserved || desktop.is_some_and(|app| same_path(app, &path)) {
+            if !configured.is_empty() { return Err("opencode_gui_is_not_cli".into()); }
+            continue;
+        }
+        if configured.is_empty() && bundled.as_ref().is_some_and(|exe| same_path(exe, &path)) {
+            continue;
+        }
         return Ok(Some(path));
     }
-    if !cfg.exe_path.is_empty() {return Err("opencode_exe_invalid".into());}
+    if !configured.is_empty() { return Err("opencode_exe_invalid".into()); }
     Ok(None)
 }
+
 pub(crate) fn desktop_executable() -> Result<Option<PathBuf>, String> {
-    let cfg = config();
+    find_desktop(&config(), &desktop_candidates())
+}
+
+fn find_desktop(cfg: &OpenCodeClientConfig, candidates: &[PathBuf]) -> Result<Option<PathBuf>, String> {
+    let valid = |path: &std::path::Path| {
+        if !crate::local_client::desktop_for_cli(path, "opencode", &cfg.exe_path) {
+            return false;
+        }
+        // 已保存的同名程序也必须是桌面版，保留用户自定义名称的启动器。
+        #[cfg(windows)]
+        if windows::matches_name(path.file_name().unwrap_or_default()) {
+            return windows::classify(path, candidates) == Program::Desktop;
+        }
+        true
+    };
     if !cfg.desktop_exe_path.is_empty() {
-        let path = PathBuf::from(cfg.desktop_exe_path);
-        if !crate::local_client::desktop_for_cli(&path, "opencode", &cfg.exe_path) { return Err("opencode_desktop_exe_invalid".into()); }
+        let path = PathBuf::from(&cfg.desktop_exe_path);
+        if !valid(&path) { return Err("opencode_desktop_exe_invalid".into()); }
         return Ok(Some(path));
     }
-    Ok(desktop_candidates().into_iter().find(|p|crate::local_client::desktop_for_cli(p, "opencode", &cfg.exe_path)))
+    Ok(candidates.iter().find(|p| valid(p)).cloned())
 }
 #[cfg(target_os = "linux")]
 fn desktop_candidates() -> Vec<PathBuf> {
@@ -65,22 +102,29 @@ fn desktop_candidates() -> Vec<PathBuf> {
           "/usr/bin/opencode-desktop"], "opencode-desktop", "OpenCode")
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+pub(crate) fn desktop_candidates() -> Vec<PathBuf> {
+    windows::desktop_candidates(paths::env_nonempty("LOCALAPPDATA"),
+        ["ProgramFiles", "ProgramFiles(x86)"].into_iter().filter_map(paths::env_nonempty))
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 fn desktop_candidates() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
-    if cfg!(windows) {
-        if let Some(local) = paths::env_nonempty("LOCALAPPDATA") {
-            for relative in ["Programs/ai.opencode.desktop/OpenCode.exe", "Programs/OpenCode/OpenCode.exe", "OpenCode/OpenCode.exe"] {
-                candidates.push(local.join(relative));
-            }
-        }
-    } else if cfg!(target_os="macos") {
+    if cfg!(target_os="macos") {
         candidates.push(PathBuf::from("/Applications/OpenCode.app"));
         if let Some(home)=paths::home_dir(){candidates.push(home.join("Applications/OpenCode.app"));}
     }
     candidates
 }
 pub(crate) fn bundled_cli(app: &std::path::Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let sibling = app.parent()?.join("opencode-cli.exe");
+        if sibling.is_file() && !crate::local_client::same_path(&sibling, app) {
+            return Some(sibling);
+        }
+    }
     #[cfg(target_os = "linux")]
     let resolved = app.canonicalize().unwrap_or_else(|_| app.to_owned());
     #[cfg(target_os = "linux")]
@@ -323,8 +367,23 @@ pub fn opencode_client_get() -> Result<Value, String> {
 }
 #[tauri::command]
 pub fn opencode_client_detect() -> Value {
-    json!({"exePath":standalone_cli().ok().flatten().map(|p|p.to_string_lossy().to_string()),
-        "desktopExePath":desktop_executable().ok().flatten().map(|p|p.to_string_lossy().to_string())})
+    detect_paths(&config(), &desktop_candidates())
+}
+
+fn detect_paths(cfg: &OpenCodeClientConfig, candidates: &[PathBuf]) -> Value {
+    // 仅在 Windows 主动重搜时跳过已失效的配置，执行导入或切换仍要严格校验。
+    let desktop = match find_desktop(cfg, candidates) {
+        Err(_) if cfg!(windows) => find_desktop(&OpenCodeClientConfig::default(), candidates),
+        result => result,
+    }.ok().flatten();
+    let cli = match find_cli(&cfg.exe_path, desktop.as_deref(), candidates) {
+        Err(_) if cfg!(windows) => find_cli("", desktop.as_deref(), candidates),
+        result => result,
+    }.ok().flatten();
+    json!({
+        "exePath": cli.map(|p| p.to_string_lossy().into_owned()),
+        "desktopExePath": desktop.map(|p| p.to_string_lossy().into_owned())
+    })
 }
 
 /// 所有客户端路径写入共用此入口；检查与持久化都在原生操作锁内，避免授权启动时换路径。

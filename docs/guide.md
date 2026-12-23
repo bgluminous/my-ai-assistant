@@ -131,6 +131,17 @@ The charts break down tokens and costs by model, source, and token type.
   of long-context, time-based, and multimodal estimates, see the
   [bundled pricing table](../src-tauri/resources/pricing.default.json).
 
+### Find clients on Windows
+
+Open **Settings → Clients** and select **Find automatically** beside Cursor, ChatGPT / Codex,
+Claude Desktop / Claude Code, or OpenCode V2. For custom installs, select **Search all drives**.
+
+The search checks local fixed drives one folder level at a time. It skips inaccessible folders
+and reparse points. The dialog shows the current drive, depth, and folder count.
+**Cancel search** and Esc keep the paths already found. The search stops when it finds both
+the desktop app and standalone CLI. Cursor only needs the desktop app. Select **Find next**
+to look for another copy. Review the paths and click **Done** in Settings to save.
+
 ### Local clients on Linux
 
 In **Settings**, use automatic detection or enter the absolute path to the desktop executable or

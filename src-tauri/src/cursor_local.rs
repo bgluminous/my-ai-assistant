@@ -1,16 +1,12 @@
 //! Cursor 客户端探测、运行管理及账户切换。Linux 在官方客户端内登录独立配置，
 //! Windows 和 macOS 沿用本机认证库。
 
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tauri::{AppHandle, Emitter};
 
 use crate::local_client::{
     launch_detached_windows, wait_exit, ClientStatus, CloseResult, LaunchResult, LogoutResult,
@@ -405,39 +401,26 @@ pub fn cursor_client_set(exe_path: String) -> Result<CursorClientView, String> {
 }
 
 // ---------------------------------------------------------------------------
-// 真实文件系统扫描（逐深度 BFS + 黑名单剪枝 + 进度事件 + 可取消）
-// ---------------------------------------------------------------------------
+// Windows 使用公共固定盘搜索。保留 macOS / Linux 的安装位置和目录筛选策略。
 
-/// 逐深度遍历的最大深度（从盘符根算起）：限制深目录树耗时，并避免 junction/软链成环。
-const SCAN_MAX_DEPTH: usize = 8;
-
-/// 扫描取消标志：cursor_client_scan_cancel 置真，扫描循环每处理一个目录检查一次。
-fn scan_cancel_flag() -> &'static AtomicBool {
-    static F: OnceLock<AtomicBool> = OnceLock::new();
-    F.get_or_init(|| AtomicBool::new(false))
+#[tauri::command]
+pub fn cursor_client_detect() -> serde_json::Value {
+    json!({ "exePath": resolve_exe_path().ok() })
 }
 
-/// 目录名黑名单（不分大小写）：系统/回收站/临时/依赖等明显不含 Cursor 安装的目录，剪枝提速。
-fn is_blacklisted(name: &str) -> bool {
-    const COMMON: &[&str] = &["node_modules", ".git", ".cache"];
-    const WIN: &[&str] = &[
-        "Windows",
-        "$Recycle.Bin",
-        "System Volume Information",
-        "Windows.old",
-        "Package Cache",
-        "Temp",
-    ];
-    const MAC: &[&str] = &["System", "private", ".Trashes", ".Spotlight-V100"];
-    let extra = if cfg!(target_os = "macos") { MAC } else { WIN };
-    COMMON
-        .iter()
-        .chain(extra.iter())
-        .any(|b| b.eq_ignore_ascii_case(name))
+#[cfg(not(windows))]
+pub(crate) fn skip_scan_dir(name: &str) -> bool {
+    let extra: &[&str] = if cfg!(target_os = "macos") {
+        &["System", "private", ".Trashes", ".Spotlight-V100"]
+    } else {
+        &["Windows", "$Recycle.Bin", "System Volume Information", "Windows.old", "Package Cache", "Temp"]
+    };
+    ["node_modules", ".git", ".cache"].iter().chain(extra)
+        .any(|skip| name.eq_ignore_ascii_case(skip))
 }
 
-/// 扫描起点：Windows 为所有存在的盘符根；macOS 为应用目录、用户主目录与已挂载卷。
-fn scan_roots() -> Vec<PathBuf> {
+#[cfg(not(windows))]
+pub(crate) fn scan_roots() -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
     #[cfg(target_os = "linux")]
     {
@@ -448,14 +431,7 @@ fn scan_roots() -> Vec<PathBuf> {
         roots.sort();
         roots.dedup();
     }
-    if cfg!(target_os = "windows") {
-        for c in b'A'..=b'Z' {
-            let p = PathBuf::from(format!("{}:\\", c as char));
-            if p.exists() {
-                roots.push(p);
-            }
-        }
-    } else if cfg!(target_os = "macos") {
+    if cfg!(target_os = "macos") {
         roots.push(PathBuf::from("/Applications"));
         if let Some(home) = paths::home_dir() {
             roots.push(home.join("Applications"));
@@ -473,203 +449,13 @@ fn scan_roots() -> Vec<PathBuf> {
     roots
 }
 
-/// 追加命中路径并去重（不分大小写）；新加入返回 true。
-fn push_unique(found: &mut Vec<String>, path: &Path) -> bool {
-    let s = path.to_string_lossy().to_string();
-    if found.iter().any(|f| if cfg!(target_os = "linux") {
-        crate::local_client::same_path(Path::new(f), path)
-    } else { f.eq_ignore_ascii_case(&s) }) {
-        false
-    } else {
-        found.push(s);
-        true
-    }
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ScanProgress {
-    scanned: usize,
-    depth: usize,
-    current: String,
-    found: Vec<String>,
-}
-
-/// 可暂停/续扫的扫描会话：命中一个即返回并保留状态，下次从原处继续。
-struct ScanState {
-    level: VecDeque<PathBuf>,
-    next: VecDeque<PathBuf>,
-    depth: usize,
-    scanned: usize,
-    found: Vec<String>,
-    want_app: bool,
-}
-
-impl ScanState {
-    fn new() -> Self {
-        ScanState {
-            level: scan_roots().into_iter().collect(),
-            next: VecDeque::new(),
-            depth: 0,
-            scanned: 0,
-            found: Vec::new(),
-            want_app: cfg!(target_os = "macos"),
-        }
-    }
-    fn progress(&self, current: String) -> ScanProgress {
-        ScanProgress {
-            scanned: self.scanned,
-            depth: self.depth,
-            current,
-            found: self.found.clone(),
-        }
-    }
-}
-
-/// 跨命令调用保留的扫描会话（None = 无进行中的会话）。
-fn scan_state() -> &'static Mutex<Option<ScanState>> {
-    static S: OnceLock<Mutex<Option<ScanState>>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new(None))
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StepResult {
-    /// 本次新命中的路径；None 表示本步没有新命中（通常伴随 done 或 cancelled）。
-    pub found: Option<String>,
-    /// 扫描是否已结束（无更多目录、命中的是最后一个、或被取消）。
-    pub done: bool,
-    /// 是否因取消而结束。
-    pub cancelled: bool,
-    pub scanned: usize,
-    pub depth: usize,
-}
-
-/// 推进扫描直到命中下一个 Cursor 或扫描结束。restart=true 丢弃旧会话从头开始；
-/// 命中即暂停并保留会话供下次继续，扫到底/取消则清除会话。
-fn step_blocking(app: AppHandle, restart: bool) -> StepResult {
-    let mut guard = scan_state().lock().unwrap_or_else(|e| e.into_inner());
-    if restart {
-        *guard = None;
-    }
-    let mut state = match guard.take() {
-        Some(s) => s,
-        None => {
-            scan_cancel_flag().store(false, Ordering::SeqCst);
-            ScanState::new()
-        }
-    };
-    let mut last_emit = Instant::now();
-
-    loop {
-        if scan_cancel_flag().load(Ordering::SeqCst) {
-            let _ = app.emit("cursor-scan-progress", state.progress(String::new()));
-            return StepResult {
-                found: None,
-                done: true,
-                cancelled: true,
-                scanned: state.scanned,
-                depth: state.depth,
-            };
-        }
-        let dir = match state.level.pop_front() {
-            Some(d) => d,
-            None => {
-                // 本层扫完：进入下一层；下一层为空或已达深度上限则结束。
-                if state.next.is_empty() || state.depth >= SCAN_MAX_DEPTH {
-                    let _ = app.emit("cursor-scan-progress", state.progress(String::new()));
-                    return StepResult {
-                        found: None,
-                        done: true,
-                        cancelled: false,
-                        scanned: state.scanned,
-                        depth: state.depth,
-                    };
-                }
-                state.level = std::mem::take(&mut state.next);
-                state.depth += 1;
-                continue;
-            }
-        };
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            continue; // 权限不足/瞬时错误：静默跳过该目录
-        };
-        state.scanned += 1;
-        let mut hit: Option<String> = None;
-        for entry in rd.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if state.want_app {
-                if ft.is_dir() && name.eq_ignore_ascii_case("Cursor.app") {
-                    if push_unique(&mut state.found, &entry.path()) {
-                        hit = Some(entry.path().to_string_lossy().to_string());
-                    }
-                    continue; // 命中 .app，不深入其内部
-                }
-            } else if (ft.is_file() || cfg!(target_os = "linux") && ft.is_symlink()) && scan_candidate(&entry.path(), &name) {
-                if push_unique(&mut state.found, &entry.path()) {
-                    hit = Some(entry.path().to_string_lossy().to_string());
-                }
-                continue;
-            }
-            if ft.is_dir() && !is_blacklisted(&name) {
-                state.next.push_back(entry.path());
-            }
-        }
-        if hit.is_some() || last_emit.elapsed() >= Duration::from_millis(200) {
-            last_emit = Instant::now();
-            let _ = app.emit(
-                "cursor-scan-progress",
-                state.progress(dir.to_string_lossy().to_string()),
-            );
-        }
-        if let Some(path) = hit {
-            // 命中即暂停：仍有待扫目录则保留会话，否则本次即最后一个。
-            let done = state.level.is_empty() && state.next.is_empty();
-            let scanned = state.scanned;
-            let depth = state.depth;
-            if !done {
-                *guard = Some(state);
-            }
-            return StepResult {
-                found: Some(path),
-                done,
-                cancelled: false,
-                scanned,
-                depth,
-            };
-        }
-    }
-}
-
-fn scan_candidate(path: &Path, name: &str) -> bool {
+#[cfg(not(windows))]
+pub(crate) fn scan_candidate(path: &Path, name: &str) -> bool {
     #[cfg(target_os = "linux")]
     return (name.eq_ignore_ascii_case("cursor") || crate::local_client::linux::appimage_named(path, "Cursor"))
         && crate::local_client::linux::executable(path);
     #[cfg(not(target_os = "linux"))]
-    { let _ = path; name.eq_ignore_ascii_case("Cursor.exe") }
-}
-
-/// 推进一步扫描：restart=true 从头开始，false 从上次命中处继续；命中即返回并暂停。
-/// 进度经 "cursor-scan-progress" 事件上报。重活放阻塞线程池执行。
-#[tauri::command]
-pub async fn cursor_client_scan_step(
-    app: AppHandle,
-    restart: bool,
-) -> Result<StepResult, String> {
-    let _operation = crate::operations::begin()?;
-    tauri::async_runtime::spawn_blocking(move || step_blocking(app, restart))
-        .await
-        .map_err(|e| e.to_string())
-}
-
-/// 请求取消正在进行的扫描（下一次目录检查时生效）。
-#[tauri::command]
-pub fn cursor_client_scan_cancel() {
-    scan_cancel_flag().store(true, Ordering::SeqCst);
+    { let _ = (path, name); false }
 }
 
 /// 查询本地 Cursor 客户端状态（不涉及账户，不因账户问题报错）。

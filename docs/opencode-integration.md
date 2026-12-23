@@ -192,7 +192,16 @@ serviceAccountId，不把成员切片拼成工作区总量。汇总可能存在�
 删除助手账户不会注销客户端登录。需要注销时，请在 OpenCode 中管理本机登录。
 
 配置分别支持 CLI、Desktop 及两端已有数据库的绝对路径，留空使用自动检测。
-Desktop 单独安装时使用应用包内置 CLI；Windows 支持 `ai.opencode.desktop` 安装目录。
+在「设置 → 客户端 → OpenCode V2」点击「自动搜索」可查找桌面版和独立 CLI。
+Windows 支持 `opencode-desktop.exe` 和 `OpenCode.exe`。桌面版会自动关联
+同目录的 `opencode-cli.exe` 或 `resources` 内的 CLI。只装桌面版时独立 CLI 栏可留空。
+
+Windows 的「全盘搜索」仅在手动点击后运行。搜索先检查所有本地固定盘的根目录，
+再逐层检查子目录，跳过不可访问的目录和重解析点。搜索不会运行候选程序。
+浮层显示当前盘符、层级、已扫描的目录数和两类程序的查找结果。
+找到一类立即填入对应路径，找齐两类或遍历结束后停止。
+点击「取消搜索」或按 Esc 可停止扫描并保留已填入的路径。返回设置后点「完成」保存。
+
 点击「仅 CLI」「仅 Desktop」或「两端一起」即开始切换，后端只处理对应的客户端。
 只有选中 Desktop 才关闭和启动桌面应用，未选端的路径错误不会阻止所选端切换。
 两端都选时，同一数据库只激活一次，不同本地数据库分别执行并汇总结果。
@@ -211,6 +220,7 @@ CLI 调用使用参数数组、有界输出和超时，不执行拼接的 shell 
 ```powershell
 cargo test --manifest-path scripts/opencode-tests/Cargo.toml --offline
 node --experimental-vm-modules --test scripts/test-opencode-cache.mjs scripts/test-subscription-pricing.mjs
+node --experimental-vm-modules --test scripts/test-account-interactions.mjs scripts/test-i18n.mjs
 ```
 
 Rust 测试复用生产解析、归档、OAuth 与客户端适配模块，只替换 IPC、设置与网络 / CLI 传输。

@@ -22,6 +22,7 @@ mod cursor_local;
 mod http;
 mod launch;
 mod local_client;
+mod client_scan;
 mod linked_clients;
 #[cfg_attr(target_os = "linux", path = "claude_desktop_linux.rs")]
 mod claude_desktop;
@@ -211,8 +212,11 @@ pub fn run() {
             cursor_local::cursor_logout_local,
             cursor_local::cursor_client_get,
             cursor_local::cursor_client_set,
-            cursor_local::cursor_client_scan_step,
-            cursor_local::cursor_client_scan_cancel,
+            cursor_local::cursor_client_detect,
+            client_scan::client_scan_targets,
+            client_scan::client_scan_prepare,
+            client_scan::client_scan_run,
+            client_scan::client_scan_cancel,
             cursor_local::cursor_client_status,
             cursor_local::cursor_client_close,
             cursor_local::cursor_client_launch,

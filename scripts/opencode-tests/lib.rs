@@ -31,6 +31,9 @@ mod process {
 }
 #[path = "../../src-tauri/src/local_client.rs"]
 mod local_client;
+#[cfg(windows)]
+#[path = "../../src-tauri/src/client_scan.rs"]
+mod client_scan;
 #[path = "../../src-tauri/src/opencode_clients.rs"]
 mod opencode_clients;
 mod linked_clients {

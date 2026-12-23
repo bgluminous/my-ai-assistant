@@ -512,9 +512,22 @@ pub fn claude_client_set(exe_path: String, cli_exe_path: Option<String>, desktop
 /// 探测常见安装位置，不写配置。
 #[tauri::command]
 pub fn claude_client_detect() -> Value {
-    let desktop=resolve_exe_path().ok();
-    json!({"exePath":desktop.as_ref().map(|p|p.to_string_lossy().to_string()),
-        "cliExePath":crate::local_client::independent_cli("claude", "", desktop.as_deref()).map(|p|p.to_string_lossy().to_string())})
+    #[cfg(windows)]
+    {
+        let cfg = current();
+        crate::client_scan::windows::detect_pair(
+            crate::client_scan::Client::Claude, &cfg.exe_path, &cfg.cli_exe_path, detect_candidates,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let desktop = resolve_exe_path().ok();
+        let cli = crate::local_client::independent_cli("claude", "", desktop.as_deref());
+        json!({
+            "exePath": desktop.map(|p| p.to_string_lossy().into_owned()),
+            "cliExePath": cli.map(|p| p.to_string_lossy().into_owned())
+        })
+    }
 }
 
 #[tauri::command]

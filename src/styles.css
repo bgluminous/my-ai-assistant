@@ -1693,8 +1693,88 @@ input.price-input {
 .settings-group .toggle-group .toggle { margin: 0; }
 .settings-group .toggle-group { gap: 14px; margin: 0; }
 .settings-group .compact-select { width: min(100%, 240px); }
-.settings-group .settings-path-row { margin-top: 0; gap: 8px; }
 .settings-group .settings-key-clear { margin-top: 10px; }
+.client-search-heading, .client-scan-heading, .client-scan-actions,
+.client-scan-metrics, .client-scan-results > div, .client-scan-results dt {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.client-search-heading { flex-wrap: wrap; gap: 8px; }
+.client-search-heading h4, .client-scan-heading h3 { margin: 0 auto 0 0; }
+#client-path-status {
+  position: absolute;
+  z-index: 2;
+  top: 16px;
+  right: 76px;
+  max-width: calc(100% - 320px);
+  margin: 0;
+  background: var(--surface-2);
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-md);
+}
+#client-scan-modal .modal-card { max-width: 490px; }
+#client-scan-modal svg {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.client-scan-heading > svg { color: var(--accent); }
+.client-scan-heading h3 { font-size: 16px; }
+.client-scan-metrics, .client-scan-actions, .client-scan-results > div { justify-content: space-between; }
+.client-scan-metrics { margin: 12px 0 10px; font-variant-numeric: tabular-nums; }
+#client-scan-location { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+#client-scan-count { flex: none; }
+.client-scan-track { height: 4px; overflow: hidden; border-radius: 4px; background: var(--border-strong); }
+.client-scan-track::before { content: ""; display: block; height: 100%; }
+[data-phase="running"] .client-scan-track::before {
+  width: 35%;
+  background: var(--accent-gradient);
+  animation: app-update-progress-slide 1.5s linear infinite;
+}
+[data-phase="done"] .client-scan-track::before { background: var(--ok); }
+[data-phase="empty"] .client-scan-track::before { background: var(--warn); }
+[data-phase="failed"] #client-scan-message { color: var(--bad); }
+.client-scan-results {
+  background: var(--well);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 0 14px;
+  margin: 18px 0;
+  font-size: 13px;
+}
+.client-scan-results > div { min-height: 46px; }
+.client-scan-results > div + div { border-top: 1px solid var(--border); }
+.client-scan-results dt { flex: none; font-weight: 600; }
+.client-scan-results dd {
+  margin: 0;
+  text-align: right;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--muted);
+}
+.client-scan-results dd.found { color: var(--ok); }
+/* 为较长的结果说明预留三行，状态切换时保持弹窗和操作按钮位置不变。 */
+.client-scan-actions { min-height: 64px; font-size: 13px; }
+#client-scan-message { flex: 1; max-height: 64px; overflow: auto; overflow-wrap: anywhere; }
+.client-scan-actions button { flex: none; min-width: 92px; }
+#client-scan-action:lang(en) { min-width: 128px; }
+#client-scan-back { padding: 10px 12px; }
+@media (prefers-reduced-motion: reduce) {
+  [data-phase="running"] .client-scan-track::before { animation: none; transform: translateX(93%); }
+}
+@media (max-width: 680px) {
+  #client-path-status { max-width: calc(100% - 94px); }
+  .client-scan-metrics { flex-wrap: wrap; }
+  .client-scan-actions { flex-wrap: wrap; }
+  #client-scan-message { flex-basis: 100%; }
+}
 .sync-reset-row {
   display: flex;
   flex-wrap: wrap;
@@ -1705,7 +1785,6 @@ input.price-input {
 }
 .sync-reset-row > div { min-width: 0; font-size: 12px; color: var(--muted); }
 .sync-reset-row code { display: block; margin-top: 4px; overflow-wrap: anywhere; color: var(--text); }
-.settings-path-row > .grow { flex-basis: 200px; min-width: 0; }
 .settings-panel > .sync-setup,
 .settings-panel > .status { margin: 0; }
 .settings-password-row { margin: 0; padding: 16px; border-radius: var(--radius); background: var(--well); }
@@ -1984,15 +2063,6 @@ button.primary.danger { background: var(--bad); box-shadow: none; }
 }
 .switch-step.done .switch-step-icon::after { content: "✓"; color: var(--ok); }
 .switch-step.fail .switch-step-icon::after { content: "✕"; color: var(--bad); }
-
-/* Cursor 客户端路径：自动扫描进度 */
-.scan-progress {
-  margin: 8px 0 0;
-  font-family: var(--font-mono);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
 
 @keyframes modal-in {
   from { opacity: 0; transform: translateY(8px) scale(0.985); }

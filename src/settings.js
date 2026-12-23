@@ -1,6 +1,7 @@
 import { bindText, errorCode, languagePreference, setLanguage, translate } from "./i18n.js";
 import { createModal } from "./modal.js";
-import { el, invoke, listen, getNumberUnit, setNumberUnit, fmtTokens, resetError, fillStatus } from "./shared.js";
+import { clientNotice, initClientSearch, resetClientSearch } from "./client_search.js";
+import { el, invoke, getNumberUnit, setNumberUnit, fmtTokens, resetError, fillStatus } from "./shared.js";
 import { confirmDialog, getRefreshIntervalMinutes, setRefreshInterval, refreshAccounts } from "./accounts.js";
 import { initSyncSettings, loadSyncSettings, saveSyncSettings } from "./usage_sync.js";
 
@@ -9,7 +10,7 @@ import { initSyncSettings, loadSyncSettings, saveSyncSettings } from "./usage_sy
 //   通知已渲染的视图即时重绘；
 // - 定时刷新间隔（账户状态与用量统计共用），实际存取与定时器由 accounts.js 托管，写入统一 settings.json；
 // - 开机启动：自启动开关注册在系统（后端 autostart_get / set），静默启动偏好存 settings.json；
-// - Cursor / ChatGPT / Claude Desktop 客户端路径，由后端持久化到 settings.json
+// - Cursor / ChatGPT / Claude Desktop / OpenCode 客户端路径，由后端持久化到 settings.json
 //   （*_client_get / set / detect），用于切换账户后启动对应客户端；
 // - 数据备份：全量导出 / 导入（backup_export / backup_import_*），文件含全部设置与账号，
 //   以及已删除 Cursor 账户保留的统计数据，可选密码加密；界面偏好（主题、数字单位）存
@@ -62,7 +63,7 @@ let settingsModal;
 function getSettingsModal() {
   return settingsModal ||= createModal(el("#settings-modal"), {
     isBusy: () => backupBusy,
-    onClose() { if (scanning) void onScanCancel(); },
+    onClose: resetClientSearch,
   });
 }
 
@@ -92,9 +93,6 @@ const intervalStatus = statusBox("#interval-status");
 const localSyncStatus = statusBox("#local-sync-status");
 const autostartStatus = statusBox("#autostart-status");
 const backupStatus = statusBox("#backup-status");
-const cursorPathStatus = statusBox("#cursor-path-status");
-const codexPathStatus = statusBox("#codex-path-status");
-const claudePathStatus = statusBox("#claude-path-status");
 
 function renderUnitSeg() {
   const current = getNumberUnit();
@@ -379,162 +377,60 @@ function onBackupPasswordOk() {
   }
 }
 
-/* ---------- 客户端路径（Cursor / ChatGPT / Claude Desktop） ---------- */
+/* ---------- 客户端路径 ---------- */
 
-// 三个客户端路径输入框与后端配置命令的对应；name / detect 仅 ChatGPT 与 Claude Desktop 有
-//（它们走一键探测，Cursor 走下面的逐个扫描）
+// 程序路径参与自动探测和全盘搜索，数据目录与数据库只参与设置的读取和保存。
+// OpenCode 的 exePath 是 CLI，其余客户端的 exePath 是桌面程序。
 const CLIENT_PATHS = [
-  { input: "#opencode-exe-path", get: "opencode_client_get", set: "opencode_client_set", invalid: "opencode_exe_invalid",
-    status: statusBox("#opencode-path-status"), name: "OpenCode V2 CLI", detectBtn: "#opencode-detect", detect: "opencode_client_detect", dbInput: "#opencode-db-path", extraPaths: { desktopExePath: "#opencode-desktop-exe-path", desktopDbPath: "#opencode-desktop-db-path" } },
   {
-    input: "#cursor-exe-path",
-    get: "cursor_client_get",
-    set: "cursor_client_set",
-    invalid: "cursor_exe_invalid",
-    status: cursorPathStatus,
+    kind: "opencode", name: "OpenCode V2", desktop: "OpenCode Desktop", cli: "OpenCode CLI",
+    desktopKey: "desktopExePath", cliKey: "exePath",
+    fields: { exePath: "#opencode-exe-path", desktopExePath: "#opencode-desktop-exe-path",
+      dbPath: "#opencode-db-path", desktopDbPath: "#opencode-desktop-db-path" },
   },
   {
-    input: "#codex-exe-path",
-    extraPaths: { cliExePath: "#codex-cli-exe-path" },
-    get: "codex_client_get",
-    set: "codex_client_set",
-    invalid: "codex_exe_invalid",
-    status: codexPathStatus,
-    name: "ChatGPT",
-    detectBtn: "#codex-detect",
-    detect: "codex_client_detect",
+    kind: "cursor", name: "Cursor", desktop: "Cursor", desktopKey: "exePath",
+    fields: { exePath: "#cursor-exe-path" },
   },
   {
-    input: "#claude-exe-path",
-    extraPaths: { cliExePath: "#claude-cli-exe-path", desktopDataPath: "#claude-desktop-data-path" },
-    get: "claude_client_get",
-    set: "claude_client_set",
-    invalid: "claude_exe_invalid",
-    status: claudePathStatus,
-    name: "Claude Desktop",
-    detectBtn: "#claude-detect",
-    detect: "claude_client_detect",
+    kind: "codex", name: "ChatGPT / Codex", desktop: "ChatGPT / Codex", cli: "Codex CLI",
+    desktopKey: "exePath", cliKey: "cliExePath",
+    fields: { exePath: "#codex-exe-path", cliExePath: "#codex-cli-exe-path" },
+  },
+  {
+    kind: "claude", name: "Claude Desktop / Claude Code", desktop: "Claude Desktop", cli: "Claude Code",
+    desktopKey: "exePath", cliKey: "cliExePath",
+    fields: { exePath: "#claude-exe-path", cliExePath: "#claude-cli-exe-path",
+      desktopDataPath: "#claude-desktop-data-path" },
   },
 ];
 
-/** 回显三个客户端已保存的路径；非 Tauri 环境读取失败静默（仅影响回显）。 */
 async function loadClientPaths() {
-  for (const c of CLIENT_PATHS) {
-    try {
-      const v = await invoke(c.get);
-      el(c.input).value = (v && v.exePath) || "";
-      if (c.dbInput) el(c.dbInput).value = v?.dbPath || "";
-      for (const [key, input] of Object.entries(c.extraPaths || {})) el(input).value = v?.[key] || "";
-    } catch {
-      // 浏览器直开等非 Tauri 环境静默
-    }
-  }
-}
-
-/** 一键探测常见安装位置，命中即填入输入框（保存仍需点「完成」）。 */
-async function onDetect(c) {
-  const btn = el(c.detectBtn);
-  btn.disabled = true;
-  c.status.set("", translate("settings.searchingForLocal", c.name));
-  try {
-    const r = await invoke(c.detect);
-    const found = [];
-    if (r?.exePath) { el(c.input).value = r.exePath; found.push(r.exePath); }
-    for (const [key, input] of Object.entries(c.extraPaths || {})) {
-      if (r?.[key]) { el(input).value = r[key]; found.push(r[key]); }
-    }
-    if (found.length) {
-      c.status.set("ok", translate("settings.foundClientPathsClickDoneToSave", found.length));
-    } else {
-      c.status.set("warn", translate("settings.couldNotFindEnterTheFullPath", c.name));
-    }
-  } catch (error) {
-    c.status.set("bad", translate("settings.searchFailed", resetError(error)));
-  } finally {
-    btn.disabled = false;
-  }
-}
-
-/* ---------- Cursor 路径逐个扫描 ---------- */
-
-let scanning = false;
-let sessionActive = false; // 是否有可继续的扫描会话（上次命中且未扫完）
-let unlistenScan = null;
-
-function setScanProgress(text) {
-  const box = el("#cursor-scan-progress");
-  if (!text) {
-    box.hidden = true;
-    box.textContent = "";
-    return;
-  }
-  box.hidden = false;
-  bindText(box, text);
-}
-
-function updateScanButton() {
-  bindText(el("#cursor-detect"), () => sessionActive ? translate("settings.findNext") : translate("settings.findAutomatically"));
-}
-
-// 逐个查找：命中一个即暂停并填入输入框，再点「搜索下一个」从原处继续，直到扫完。
-async function onStep() {
-  if (scanning) return;
-  const restart = !sessionActive;
-  scanning = true;
-  el("#cursor-detect").disabled = true;
-  el("#cursor-scan-cancel").hidden = false;
-  cursorPathStatus.set("", () => restart ? translate("settings.scanningForCursor") : translate("settings.findingTheNextMatch"));
-  setScanProgress(() => translate("settings.scanning"));
-  try {
-    // 先挂上进度监听，再触发扫描，避免漏掉早期事件。
-    unlistenScan = await listen("cursor-scan-progress", (e) => {
-      const p = (e && e.payload) || {};
-      const cur = p.current ? `：${p.current}` : "";
-      setScanProgress(() => translate("settings.scannedFoldersDepth", p.scanned || 0, p.depth || 0, cur));
+  const modal = getSettingsModal();
+  const session = modal.session;
+  resetClientSearch();
+  await Promise.all(CLIENT_PATHS.map(async client => {
+    const fields = Object.entries(client.fields).map(([key, selector]) => {
+      const input = el(selector);
+      return { key, input, initial: input.value };
     });
-    const r = await invoke("cursor_client_scan_step", { restart });
-    if (r && r.found) {
-      el("#cursor-exe-path").value = r.found;
-      if (r.done) {
-        sessionActive = false;
-        cursorPathStatus.set("ok", () => translate("settings.lastMatchClickDoneToSave", r.found));
-      } else {
-        sessionActive = true;
-        cursorPathStatus.set("ok", () => translate("settings.foundClickDoneToSaveOrFind", r.found));
+    try {
+      const config = await invoke(client.kind + "_client_get");
+      if (modal.session !== session) return;
+      for (const { key, input, initial } of fields) {
+        if (input.value === initial) input.value = config?.[key] || "";
       }
-    } else if (r && r.cancelled) {
-      sessionActive = false;
-      cursorPathStatus.set("warn", () => translate("settings.scanCancelled"));
-    } else {
-      sessionActive = false;
-      cursorPathStatus.set("warn", () => restart ? translate("settings.cursorNotFoundEnterTheFullPath") : translate("settings.noFurtherMatches"));
+    } catch {
+      // 非 Tauri 环境只有静态表单，不影响用户编辑。
     }
-  } catch (error) {
-    sessionActive = false;
-    cursorPathStatus.set("bad", () => translate("settings.scanFailed", resetError(error)));
-  } finally {
-    if (unlistenScan) {
-      try { unlistenScan(); } catch { /* ignore */ }
-      unlistenScan = null;
-    }
-    setScanProgress("");
-    el("#cursor-scan-cancel").hidden = true;
-    el("#cursor-detect").disabled = false;
-    updateScanButton();
-    scanning = false;
-  }
-}
-
-async function onScanCancel() {
-  setScanProgress(() => translate("settings.cancelling"));
-  try { await invoke("cursor_client_scan_cancel"); } catch { /* ignore */ }
-  sessionActive = false;
+  }));
 }
 
 // 点「完成」：保存同步配置与客户端路径并关闭；配置无效则定位错误且不关闭。空路径 = 清除配置。
 async function onDone() {
   const operation = beginSettingsSave();
   if (!operation) return;
+  resetClientSearch();
   try {
     const saved = await saveSyncSettings(true);
     if (!operation.current()) return;
@@ -543,22 +439,21 @@ async function onDone() {
       el("#gpt-sync-result").focus();
       return;
     }
-    if (scanning) void onScanCancel();
-    for (const c of CLIENT_PATHS) {
+    for (const client of CLIENT_PATHS) {
       try {
-        await invoke(c.set, { exePath: el(c.input).value.trim(), ...(c.dbInput ? { dbPath: el(c.dbInput).value.trim() } : {}),
-          ...Object.fromEntries(Object.entries(c.extraPaths || {}).map(([key, input]) => [key, el(input).value.trim()])) });
+        const args = Object.fromEntries(Object.entries(client.fields)
+          .map(([key, selector]) => [key, el(selector).value.trim()]));
+        await invoke(client.kind + "_client_set", args);
         if (!operation.current()) return;
       } catch (error) {
         if (!operation.current()) return;
-        if (errorCode(error) === c.invalid) {
-          c.status.set("bad", translate("settings.thePathIsInvalidOrMissingCorrect"));
-        } else {
-          c.status.set("bad", translate("settings.couldNotSavePath", resetError(error)));
-        }
+        const code = errorCode(error);
+        const invalid = code === client.kind + "_exe_invalid" || code === "opencode_desktop_exe_invalid";
+        clientNotice("bad", () => invalid ? translate("settings.thePathIsInvalidOrMissingCorrect")
+          : translate("settings.couldNotSavePath", resetError(error)));
         operation.finish();
         selectSettingsSection("clients");
-        el(c.input).focus();
+        el(code === "opencode_desktop_exe_invalid" ? client.fields.desktopExePath : client.fields.exePath).focus();
         return;
       }
     }
@@ -590,6 +485,7 @@ export function initSettings() {
     } finally { operation.finish(); }
   });
   initSettingsSections();
+  initClientSearch(CLIENT_PATHS, () => getSettingsModal().busy);
   initSyncSettings(confirmDialog);
   el("#settings-btn").addEventListener("click", () => {
     if (getSettingsModal().busy) return;
@@ -604,11 +500,6 @@ export function initSettings() {
     backupStatus.clear();
     hidePasswordRow();
     updateBackupButtons();
-    for (const c of CLIENT_PATHS) c.status.clear();
-    setScanProgress("");
-    sessionActive = false;
-    updateScanButton();
-    el("#cursor-scan-cancel").hidden = true;
     el("#settings-nav [aria-selected='true']").focus();
     void loadAutostart();
     void loadClientPaths();
@@ -633,10 +524,5 @@ export function initSettings() {
   el("#backup-password").addEventListener("keydown", (e) => {
     if (e.key === "Enter") onBackupPasswordOk();
   });
-  el("#cursor-detect").addEventListener("click", () => { void onStep(); });
-  el("#cursor-scan-cancel").addEventListener("click", () => { void onScanCancel(); });
-  for (const c of CLIENT_PATHS) {
-    if (c.detectBtn) el(c.detectBtn).addEventListener("click", () => { void onDetect(c); });
-  }
   el("#settings-done").addEventListener("click", () => { void onDone(); });
 }

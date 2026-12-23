@@ -767,6 +767,276 @@ test("native OpenCode authorization retries a failed poll and settles an expired
   assert.equal(await switching, false);
 });
 
+async function searchFixture({ fullScanSupported = true, targets, detect, prepare, listenReady } = {}) {
+  const source = await readFile(new URL("../src/settings.js", import.meta.url), "utf8");
+  const runs = new Map(), listeners = new Set();
+  let seq = 0;
+  const f = await fixture(source, {
+    realModules: ["client_search"],
+    mocks: { saveSyncSettings: async () => true },
+    events: {
+      async listen(name, fn) {
+        assert.equal(name, "client-scan-progress");
+        if (listenReady) await listenReady;
+        listeners.add(fn);
+        return () => listeners.delete(fn);
+      },
+    },
+    invoke(cmd, args) {
+      if (cmd === "client_scan_targets") return targets ?? (fullScanSupported ? ["cursor", "codex", "claude", "opencode"] : []);
+      if (cmd === "opencode_client_get") return { dbPath: "cli.db", desktopDbPath: "desktop.db" };
+      if (cmd === "claude_client_get") return { desktopDataPath: "profile" };
+      if (cmd.endsWith("_client_detect")) return detect || {};
+      if (cmd === "client_scan_prepare") return prepare || ++seq;
+      if (cmd === "client_scan_run") {
+        const run = deferred();
+        runs.set(args.scanId, run);
+        return run.promise;
+      }
+      return {};
+    },
+  });
+  const q = selector => f.document.querySelector(selector);
+  const click = async selector => { q(selector).click(); await tick(); };
+  const progress = payload => { for (const fn of listeners) fn({ payload }); };
+  f.api.initSettings();
+  await click("#settings-btn");
+  await click("#settings-tab-clients");
+  return { ...f, q, click, runs, listeners, progress };
+}
+
+test("OpenCode quick detection distinguishes Desktop, missing clients and unsupported full scans", async () => {
+  const desktop = await searchFixture({ detect: { desktopExePath: "desktop.exe" } });
+  await desktop.click("#opencode-detect");
+  assert.equal(desktop.q("#opencode-desktop-exe-path").value, "desktop.exe");
+  assert.equal(desktop.q("#opencode-exe-path").value, "");
+  assert.match(desktop.q("#client-path-status").textContent, /仅找到 OpenCode Desktop/);
+  assert.ok(!desktop.calls.some(c => c.cmd === "opencode_client_set"));
+  for (const fullScanSupported of [true, false]) {
+    const f = await searchFixture({ fullScanSupported });
+    await f.click("#opencode-detect");
+    assert.equal(f.q("#opencode-scan").hidden, !fullScanSupported);
+    assert.match(f.q("#client-path-status").textContent, /OpenCode Desktop.*OpenCode CLI/);
+    assert.equal(f.q("#client-path-status").textContent.includes("全盘搜索"), fullScanSupported);
+  }
+});
+
+test("OpenCode scan keeps partial paths on cancel, ignores late events and saves only on Done", async () => {
+  const f = await searchFixture();
+  const { click, q, progress, runs, listeners } = f;
+  const dialog = q("#client-scan-modal");
+  await click("#opencode-scan");
+  const old = [...listeners][0];
+  const first = { scanId: 1, drive: "D:", depth: 2, scanned: 97, desktopExePath: "D:/desktop.exe" };
+  progress(first);
+  assert.match(q("#client-scan-location").textContent, /D:.*2/);
+  assert.match(q("#client-scan-count").textContent, /97/);
+  assert.equal(q("#opencode-desktop-exe-path").value, first.desktopExePath);
+  assert.equal(q("#opencode-exe-path").value, "");
+  await click("#client-scan-action");
+  assert.equal(dialog.dataset.phase, "cancelled");
+  assert.equal(listeners.size, 0);
+  assert.equal(f.calls.find(c => c.cmd === "client_scan_cancel").args.scanId, 1);
+  assert.equal(q("#opencode-desktop-exe-path").value, first.desktopExePath);
+  await click("#client-scan-action");
+  const late = { ...first, cliExePath: "stale.exe" };
+  old({ payload: late });
+  progress(late);
+  runs.get(1).resolve(late);
+  await tick();
+  assert.equal(dialog.dataset.phase, "running");
+  assert.equal(q("#opencode-exe-path").value, "");
+  const next = { ...first, scanId: 2, cliExePath: "C:/tools/opencode.exe" };
+  runs.get(2).resolve(next);
+  await tick();
+  assert.equal(dialog.dataset.phase, "done");
+  assert.equal(listeners.size, 0);
+  assert.equal(q("#opencode-exe-path").value, next.cliExePath);
+  await click("#client-scan-back");
+  assert.equal(dialog.hidden, true);
+  assert.ok(!f.calls.some(c => c.cmd === "opencode_client_set"));
+  await click("#settings-done");
+  const saved = f.calls.find(c => c.cmd === "opencode_client_set").args;
+  assert.equal(saved.desktopExePath, first.desktopExePath);
+  assert.equal(saved.exePath, next.cliExePath);
+  assert.equal(saved.dbPath, "cli.db");
+  assert.equal(saved.desktopDbPath, "desktop.db");
+});
+
+test("OpenCode scan can be cancelled before listener setup or by pressing Escape", async () => {
+  const token = deferred();
+  const starting = await searchFixture({ prepare: token.promise });
+  await starting.click("#opencode-scan");
+  await starting.click("#client-scan-action");
+  token.resolve(5);
+  await tick();
+  assert.equal(starting.runs.size, 0);
+  assert.equal(starting.listeners.size, 0);
+  const gate = deferred();
+  const early = await searchFixture({ listenReady: gate.promise });
+  await early.click("#opencode-scan");
+  await early.click("#client-scan-action");
+  gate.resolve();
+  await tick();
+  assert.equal(early.runs.size, 0);
+  assert.equal(early.listeners.size, 0);
+  const f = await searchFixture();
+  await f.click("#opencode-scan");
+  f.event(f.document, "keydown", { key: "Escape" });
+  assert.equal(f.q("#client-scan-modal").hidden, true);
+  assert.equal(f.q("#settings-modal").hidden, false);
+  assert.equal(f.listeners.size, 0);
+  assert.equal(f.calls.at(-1).cmd, "client_scan_cancel");
+  f.runs.get(1).resolve({ scanId: 1, cliExePath: "late.exe" });
+  await tick();
+  assert.equal(f.q("#opencode-exe-path").value, "");
+});
+
+test("OpenCode scan handles read errors, no results, and a single client without changing other fields", async () => {
+  const f = await searchFixture();
+  const { click, q, runs } = f;
+  q("#opencode-desktop-exe-path").value = "manual";
+  await click("#opencode-scan");
+  runs.get(1).reject("client_scan_no_roots");
+  await tick();
+  assert.match(q("#client-scan-message").textContent, /没有可读取/);
+  await click("#client-scan-action");
+  runs.get(2).resolve({ scanId: 2, scanned: 2 });
+  await tick();
+  assert.equal(q("#client-scan-modal").dataset.phase, "empty");
+  assert.match(q("#client-scan-message").textContent, /未找到 OpenCode Desktop 或 OpenCode CLI/);
+  await click("#client-scan-action");
+  runs.get(3).resolve({ scanId: 3, scanned: 3, cliExePath: "C:/bin/opencode.exe" });
+  await tick();
+  assert.match(q("#client-scan-message").textContent, /仅找到 OpenCode CLI/);
+  assert.equal(q("#opencode-desktop-exe-path").value, "manual");
+  assert.equal(q("#opencode-db-path").value, "cli.db");
+});
+
+test("OpenCode quick results cannot overwrite edits or a newly opened settings session", async () => {
+  const reply = deferred();
+  const f = await searchFixture({ detect: reply.promise });
+  await f.click("#opencode-detect");
+  f.q("#opencode-exe-path").value = "edited";
+  reply.resolve({ exePath: "found" });
+  await tick();
+  assert.equal(f.q("#opencode-exe-path").value, "edited");
+  const late = deferred();
+  const other = await searchFixture({ detect: late.promise });
+  await other.click("#opencode-detect");
+  await other.click("#settings-close");
+  await other.click("#settings-btn");
+  late.resolve({ desktopExePath: "late" });
+  await tick();
+  assert.equal(other.q("#opencode-desktop-exe-path").value, "");
+});
+
+for (const [kind, desktop, cli] of [
+  ["codex", "ChatGPT / Codex", "Codex CLI"],
+  ["claude", "Claude Desktop", "Claude Code"],
+]) {
+  test(kind + " uses the shared controls and preserves its own save format", async () => {
+    const f = await searchFixture({ detect: { exePath: "desktop.exe", cliExePath: "tool.cmd" } });
+    const { q, click } = f;
+    await click("#" + kind + "-detect");
+    assert.equal(q("#" + kind + "-exe-path").value, "desktop.exe");
+    assert.equal(q("#" + kind + "-cli-exe-path").value, "tool.cmd");
+    assert.ok(q("#client-path-status").textContent.includes(cli));
+    assert.equal(q("#" + kind + "-scan").hidden, false);
+    await click("#" + kind + "-scan");
+    assert.equal(f.calls.at(-1).args.client, kind);
+    assert.equal(q("#client-scan-desktop").textContent, desktop);
+    assert.equal(q("#client-scan-cli").textContent, cli);
+    f.progress({ scanId: 1, cliExePath: "C:/bin/tool.exe", depth: 2, drive: "C:", scanned: 12 });
+    assert.equal(q("#" + kind + "-cli-exe-path").value, "C:/bin/tool.exe");
+    assert.equal(q("#" + kind + "-exe-path").value, "desktop.exe");
+    f.runs.get(1).resolve({ scanId: 1, desktopExePath: "D:/apps/desktop.exe", cliExePath: "C:/bin/tool.exe" });
+    await tick();
+    assert.equal(q("#client-scan-modal").dataset.phase, "done");
+    await click("#client-scan-back");
+    assert.equal(q("#claude-desktop-data-path").value, "profile");
+    assert.equal(q("#opencode-db-path").value, "cli.db");
+    assert.equal(q("#opencode-exe-path").value, "");
+    assert.ok(!f.calls.some(c => c.cmd.endsWith("_client_set")));
+    await click("#settings-done");
+    const saved = f.calls.find(c => c.cmd === kind + "_client_set").args;
+    assert.equal(saved.exePath, "D:/apps/desktop.exe");
+    assert.equal(saved.cliExePath, "C:/bin/tool.exe");
+    if (kind === "claude") assert.equal(saved.desktopDataPath, "profile");
+  });
+}
+
+test("late Codex events cannot fill Claude Code after cancellation", async () => {
+  const f = await searchFixture();
+  await f.click("#codex-scan");
+  const late = [...f.listeners][0];
+  await f.click("#client-scan-action");
+  await f.click("#client-scan-back");
+  await f.click("#claude-scan");
+  const stale = { scanId: 1, desktopExePath: "ChatGPT.exe", cliExePath: "codex.exe" };
+  late({ payload: stale });
+  f.progress(stale);
+  f.runs.get(1).resolve(stale);
+  await tick();
+  assert.equal(f.q("#claude-exe-path").value, "");
+  assert.equal(f.q("#claude-cli-exe-path").value, "");
+  assert.equal(f.q("#codex-exe-path").value, "");
+  f.runs.get(2).resolve({ scanId: 2, cliExePath: "claude.exe" });
+  await tick();
+  assert.equal(f.q("#claude-cli-exe-path").value, "claude.exe");
+  assert.equal(f.listeners.size, 0);
+});
+
+test("Cursor has one result and can resume without resetting its previous match", async () => {
+  const f = await searchFixture();
+  await f.click("#cursor-scan");
+  assert.equal(f.q("#client-scan-cli-row").hidden, true);
+  f.runs.get(1).resolve({ scanId: 1, desktopExePath: "D:/Cursor.exe", canContinue: true });
+  await tick();
+  assert.equal(f.q("#client-scan-action").textContent, "搜索下一个");
+  await f.click("#client-scan-back");
+  assert.equal(f.q("#cursor-scan").textContent, "搜索下一个");
+  await f.click("#cursor-scan");
+  assert.equal(f.calls.at(-1).args.resumeId, 1);
+  assert.equal(f.calls.at(-1).args.scanId, 2);
+  f.runs.get(2).resolve({ scanId: 2, canContinue: false });
+  await tick();
+  assert.equal(f.q("#cursor-exe-path").value, "D:/Cursor.exe");
+  assert.match(f.q("#client-scan-message").textContent, /已无更多结果/);
+  await f.click("#client-scan-back");
+  await f.click("#codex-scan");
+  assert.equal(f.q("#client-scan-cli-row").hidden, false);
+  assert.equal(f.calls.at(-1).args.resumeId, null);
+  await f.click("#client-scan-action");
+});
+
+test("Cursor quick detection never starts a drive search while platform support is pending", async () => {
+  const pending = deferred();
+  const f = await searchFixture({ targets: pending.promise, detect: { exePath: "D:/Cursor.exe" } });
+  await f.click("#cursor-detect");
+  assert.ok(!f.calls.some(c => c.cmd === "client_scan_prepare"));
+  assert.equal(f.q("#cursor-exe-path").value, "D:/Cursor.exe");
+  assert.equal(f.q("#client-scan-modal").hidden, true);
+  pending.resolve(["cursor"]);
+  await tick();
+  assert.equal(f.q("#cursor-scan").hidden, false);
+  await f.click("#cursor-scan");
+  assert.equal(f.runs.size, 1);
+  await f.click("#client-scan-action");
+});
+
+test("systems without Windows drive search keep the Cursor directory search", async () => {
+  const f = await searchFixture({ fullScanSupported: false });
+  for (const client of ["cursor", "codex", "claude", "opencode"]) {
+    assert.equal(f.q("#" + client + "-scan").hidden, true);
+  }
+  await f.click("#cursor-detect");
+  assert.equal(f.calls.at(-1).cmd, "client_scan_run");
+  f.runs.get(1).resolve({ scanId: 1, desktopExePath: "/Applications/Cursor.app" });
+  await tick();
+  assert.equal(f.q("#cursor-exe-path").value, "/Applications/Cursor.app");
+});
+
 test("backup partial restore reports applied data, retains preference updates, and allows retry", async () => {
   const source = await readFile(new URL("../src/settings.js", import.meta.url), "utf8") + "\nexport { doImportApply };";
   let attempts = 0; const refreshed = [];

@@ -845,50 +845,49 @@
                 <p data-i18n="settings.chooseWhichClientsToStartAfterSwitching"></p>
               </div>
               <section class="settings-group" aria-labelledby="settings-cursor-title">
-                <h4 id="settings-cursor-title">Cursor</h4>
-                <label for="cursor-exe-path" data-i18n="settings.clientPath"></label>
-                <div class="row settings-path-row">
-                  <input id="cursor-exe-path" class="grow" type="text" spellcheck="false" data-i18n-placeholder="settings.fullPathToCursorExeOrCursor" />
+                <div class="client-search-heading">
+                  <h4 id="settings-cursor-title">Cursor</h4>
                   <button id="cursor-detect" class="secondary compact" type="button" data-i18n="settings.findAutomatically"></button>
-                  <button id="cursor-scan-cancel" class="secondary compact" type="button" hidden data-i18n="common.cancel"></button>
+                  <button id="cursor-scan" class="secondary compact" type="button" aria-haspopup="dialog" aria-controls="client-scan-modal" data-i18n="settings.clientFullScan" hidden></button>
                 </div>
+                <label for="cursor-exe-path" data-i18n="settings.clientPath"></label>
+                <input id="cursor-exe-path" type="text" spellcheck="false" data-i18n-placeholder="settings.fullPathToCursorExeOrCursor" />
                 <p class="muted small" data-i18n="settings.searchInstalledFoldersAndFillInThe"></p>
-                <p id="cursor-scan-progress" class="muted small scan-progress" hidden></p>
-                <p id="cursor-path-status" class="status" hidden></p>
               </section>
               <section class="settings-group" aria-labelledby="settings-codex-title">
-                <h4 id="settings-codex-title">ChatGPT</h4>
-                <label for="codex-exe-path" data-i18n="settings.desktopPath"></label>
-                <div class="row settings-path-row">
-                  <input id="codex-exe-path" class="grow" type="text" spellcheck="false" data-i18n-placeholder="settings.fullPathToChatgptExeChatgptApp" />
+                <div class="client-search-heading">
+                  <h4 id="settings-codex-title">ChatGPT / Codex</h4>
                   <button id="codex-detect" class="secondary compact" type="button" data-i18n="settings.findAutomatically"></button>
+                  <button id="codex-scan" class="secondary compact" type="button" aria-haspopup="dialog" aria-controls="client-scan-modal" data-i18n="settings.clientFullScan" hidden></button>
                 </div>
+                <label for="codex-exe-path" data-i18n="settings.desktopPath"></label>
+                <input id="codex-exe-path" type="text" spellcheck="false" data-i18n-placeholder="settings.fullPathToChatgptExeChatgptApp" />
                 <p class="muted small" data-i18n="settings.detectMicrosoftStoreAndCommonInstallationLocations"></p>
-                <label for="codex-cli-exe-path" data-i18n="settings.cliPathOptional"></label>
+                <label for="codex-cli-exe-path" data-i18n="settings.codexCliPath"></label>
                 <input id="codex-cli-exe-path" type="text" spellcheck="false" data-i18n-placeholder="settings.fullPathToCodexCliOrLeave" />
-                <p id="codex-path-status" class="status" hidden></p>
               </section>
               <section class="settings-group" aria-labelledby="settings-claude-title">
-                <h4 id="settings-claude-title">Claude Desktop</h4>
-                <label for="claude-exe-path" data-i18n="settings.desktopPath"></label>
-                <div class="row settings-path-row">
-                  <input id="claude-exe-path" class="grow" type="text" spellcheck="false" data-i18n-placeholder="settings.fullPathToClaudeExeOrClaude" />
+                <div class="client-search-heading">
+                  <h4 id="settings-claude-title">Claude Desktop / Claude Code</h4>
                   <button id="claude-detect" class="secondary compact" type="button" data-i18n="settings.findAutomatically"></button>
+                  <button id="claude-scan" class="secondary compact" type="button" aria-haspopup="dialog" aria-controls="client-scan-modal" data-i18n="settings.clientFullScan" hidden></button>
                 </div>
-                <label for="claude-cli-exe-path" data-i18n="settings.cliPathOptional"></label>
+                <label for="claude-exe-path" data-i18n="settings.desktopPath"></label>
+                <input id="claude-exe-path" type="text" spellcheck="false" data-i18n-placeholder="settings.fullPathToClaudeExeOrClaude" />
+                <label for="claude-cli-exe-path" data-i18n="settings.claudeCodePath"></label>
                 <input id="claude-cli-exe-path" type="text" spellcheck="false" data-i18n-placeholder="settings.fullPathToClaudeCodeOrLeave" />
                 <label for="claude-desktop-data-path" data-i18n="settings.desktopDataFolderOptional"></label>
                 <input id="claude-desktop-data-path" type="text" spellcheck="false" data-i18n-placeholder="settings.leaveBlankToDetectChooseAFolder" />
                 <p class="muted small" data-i18n="settings.switchBothInstalledClientsTogetherLinkThe"></p>
-                <p id="claude-path-status" class="status" hidden></p>
               </section>
               <section class="settings-group" aria-labelledby="settings-opencode-title">
-                <h4 id="settings-opencode-title">OpenCode V2</h4>
-                <label for="opencode-exe-path" data-i18n="settings.cliExecutable"></label>
-                <div class="row">
-                  <input id="opencode-exe-path" class="grow" type="text" spellcheck="false" data-i18n-placeholder="settings.fullPathToOpencodeV2Cli" />
+                <div class="client-search-heading">
+                  <h4 id="settings-opencode-title">OpenCode V2</h4>
                   <button id="opencode-detect" class="secondary compact" type="button" data-i18n="settings.findAutomatically"></button>
+                  <button id="opencode-scan" class="secondary compact" type="button" aria-haspopup="dialog" aria-controls="client-scan-modal" data-i18n="settings.clientFullScan" hidden></button>
                 </div>
+                <label for="opencode-exe-path" data-i18n="settings.cliExecutable"></label>
+                <input id="opencode-exe-path" type="text" spellcheck="false" data-i18n-placeholder="settings.fullPathToOpencodeV2Cli" />
                 <label for="opencode-desktop-exe-path" data-i18n="settings.desktopPathOptional"></label>
                 <input id="opencode-desktop-exe-path" type="text" spellcheck="false" data-i18n-placeholder="settings.opencodeExeOrOpencodeAppOrLeave" />
                 <label for="opencode-desktop-db-path" data-i18n="settings.desktopDatabaseOptional"></label>
@@ -896,7 +895,6 @@
                 <label for="opencode-db-path" data-i18n="settings.cliDatabaseOptional"></label>
                 <input id="opencode-db-path" type="text" spellcheck="false" data-i18n-placeholder="settings.leaveBlankToUseTheOpencodeCli" />
                 <p class="muted small" data-i18n="settings.usedToLinkAndSwitchLocalLogins"></p>
-                <p id="opencode-path-status" class="status" hidden></p>
               </section>
             </section>
 
@@ -929,10 +927,46 @@
           </div>
         </div>
 
+        <p id="client-path-status" class="status" role="status" aria-live="polite" hidden></p>
         <div class="modal-foot">
           <p class="muted small settings-save-note" data-i18n="settings.clickDoneToSaveSyncSettingsAnd"></p>
           <div class="modal-actions">
             <button id="settings-done" class="primary" type="button" data-i18n="settings.done"></button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="client-scan-modal" class="modal" hidden>
+      <div class="modal-backdrop" data-close></div>
+      <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="client-scan-title">
+        <div class="modal-body">
+          <div class="client-scan-heading">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.8"/><path d="m16 16 5 5"/></svg>
+            <h3 id="client-scan-title"></h3>
+            <button type="button" class="icon-btn" data-close data-i18n-aria-label="common.close">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+            </button>
+          </div>
+          <div class="client-scan-metrics muted small">
+            <span id="client-scan-location"></span>
+            <span id="client-scan-count"></span>
+          </div>
+          <div class="client-scan-track" aria-hidden="true"></div>
+          <dl class="client-scan-results">
+            <div>
+              <dt><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="4" width="19" height="13" rx="2"/><path d="M12 17v4m-4 0h8"/></svg><span id="client-scan-desktop"></span></dt>
+              <dd data-result="desktopExePath"></dd>
+            </div>
+            <div id="client-scan-cli-row">
+              <dt><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="4" width="19" height="16" rx="2"/><path d="m7 9 3 3-3 3m6 0h4"/></svg><span id="client-scan-cli"></span></dt>
+              <dd data-result="cliExePath"></dd>
+            </div>
+          </dl>
+          <div class="client-scan-actions">
+            <span id="client-scan-message" class="muted" role="status" aria-live="polite"></span>
+            <button id="client-scan-back" class="secondary compact" type="button" data-close data-i18n="settings.clientBack" hidden></button>
+            <button id="client-scan-action" class="secondary" type="button"></button>
           </div>
         </div>
       </div>

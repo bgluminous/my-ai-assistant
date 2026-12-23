@@ -529,9 +529,22 @@ pub fn codex_client_set(exe_path: String, cli_exe_path: Option<String>) -> Resul
 /// 探测常见安装位置（含 Windows Store 包），不写配置。
 #[tauri::command]
 pub fn codex_client_detect() -> Value {
-    let desktop=resolve_exe_path().ok();
-    json!({"exePath":desktop.as_ref().map(|p|p.to_string_lossy().to_string()),
-        "cliExePath":crate::local_client::independent_cli("codex", "", desktop.as_deref()).map(|p|p.to_string_lossy().to_string())})
+    #[cfg(windows)]
+    {
+        let cfg = current();
+        crate::client_scan::windows::detect_pair(
+            crate::client_scan::Client::Codex, &cfg.exe_path, &cfg.cli_exe_path, detect_candidates,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let desktop = resolve_exe_path().ok();
+        let cli = crate::local_client::independent_cli("codex", "", desktop.as_deref());
+        json!({
+            "exePath": desktop.map(|p| p.to_string_lossy().into_owned()),
+            "cliExePath": cli.map(|p| p.to_string_lossy().into_owned())
+        })
+    }
 }
 
 #[tauri::command]
