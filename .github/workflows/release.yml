@@ -230,7 +230,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
             libdbus-1-dev libssl-dev libxdo-dev patchelf file rpm xdg-utils libfuse2 \
-            xvfb xauth x11-utils xdotool wmctrl openbox stalonetray dbus-x11 python3-gi python3-dbus
+            xvfb xauth x11-utils xdotool wmctrl openbox stalonetray dbus-x11 python3-gi python3-dbus python3-xlib
 
       - name: Test Linux clients and update formats
         if: runner.os == 'Linux'

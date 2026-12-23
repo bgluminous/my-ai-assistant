@@ -10,6 +10,7 @@ import dbus
 import dbus.service
 from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GdkPixbuf, GLib
+from Xlib import X, display, error
 
 WATCHER = "org.kde.StatusNotifierWatcher"
 PROPERTIES = "org.freedesktop.DBus.Properties"
@@ -45,6 +46,10 @@ class Watcher(dbus.service.Object):
                 "ProtocolVersion": dbus.Int32(0)}
 
 
+class WaitTimeout(RuntimeError):
+    """The probe never became ready before its deadline."""
+
+
 def wait_for(read, description, timeout=45):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -52,7 +57,7 @@ def wait_for(read, description, timeout=45):
         if result:
             return result
         time.sleep(0.15)
-    raise RuntimeError(description)
+    raise WaitTimeout(description)
 
 
 def windows():
@@ -175,14 +180,44 @@ def test_shell(binary):
         close(host)
 
 
+def check_running(process, name):
+    status = process.poll()
+    if status is not None:
+        raise RuntimeError(f"{name} exited with status {status} during the XEmbed test")
+
+
+def tray_window(connection, selection, *, icon=False):
+    # A visible top-level window alone does not confirm ownership. Query the
+    # current stalonetray window every time, including after a host restart.
+    tray = connection.get_selection_owner(selection)
+    if not tray:
+        return None
+    try:
+        wm_class = tray.get_wm_class()
+        if not wm_class or wm_class[1].lower() != "stalonetray":
+            return None
+        if tray.get_attributes().map_state != X.IsViewable:
+            return None
+        if not icon:
+            return hex(tray.id)
+        # stalonetray reparents the plug into an intermediate window.
+        pending = list(tray.query_tree().children)
+        while pending:
+            child = pending.pop()
+            names = child.get_wm_class()
+            if names and names[0].lower() == "my-ai-assistant":
+                if child.get_attributes().map_state == X.IsViewable:
+                    return hex(child.id)
+            pending.extend(child.query_tree().children)
+    except error.BadWindow:
+        # An intermediate window disappeared while the tray was reparenting.
+        return None
+    return None
+
+
 def test_xembed(binary, hidpi=False):
     def xdo(*args):
         subprocess.run(["xdotool", *args], check=True)
-
-    def host_window():
-        found = subprocess.run(["xdotool", "search", "--onlyvisible", "--class", "^stalonetray$"],
-                               capture_output=True, text=True)
-        return found.stdout.splitlines()[0] if found.stdout.strip() else None
 
     def window(panel):
         return next((wid for wid, width in windows() if (width < 600 * scale) == panel), None)
@@ -192,28 +227,50 @@ def test_xembed(binary, hidpi=False):
         return subprocess.Popen(["stalonetray", "--xsync", "-c", "/dev/null", "--geometry",
                                  "1x1-0+0", "--window-type", "dock", *options])
 
+    def host_window():
+        check_running(host, "stalonetray")
+        return tray_window(connection, selection)
+
+    def embedded():
+        check_running(host, "stalonetray")
+        check_running(app, "application")
+        return tray_window(connection, selection, icon=True)
+
     scale = 2 if hidpi else 1
-    host = start_host()
-    watcher_process = None
-    app = None
+    host = watcher_process = app = None
+    connection = display.Display()
     try:
-        tray = wait_for(host_window, "XEmbed host did not start")
-        app = subprocess.Popen([binary, "--autostart"], env=dict(os.environ, GDK_SCALE=str(scale)))
-
-        def embedded():
-            tree = subprocess.check_output(["xwininfo", "-tree", "-id", tray], text=True)
-            match = re.search(r'(0x[0-9a-fA-F]+) .*?\("my-ai-assistant" ', tree)
-            return match.group(1) if match else None
-
-        icon = wait_for(embedded, "the packaged icon was not docked in stalonetray")
+        selection = connection.intern_atom(f"_NET_SYSTEM_TRAY_S{connection.get_default_screen()}")
+        # Retry only a missed initial handshake. Give a slow runner the full
+        # original timeout on its final attempt.
+        for attempt, timeout in enumerate((15, 45)):
+            host = start_host()
+            tray = wait_for(host_window, "XEmbed host did not start")
+            app = subprocess.Popen([binary, "--autostart"], env=dict(os.environ, GDK_SCALE=str(scale)))
+            try:
+                message = f"the packaged icon was not docked in stalonetray (scale={scale}, tray={tray})"
+                wait_for(embedded, message, timeout)
+                break
+            except WaitTimeout:
+                check_running(host, "stalonetray")
+                check_running(app, "application")
+                if attempt:
+                    raise
+                print(f"{message}, retrying startup once", file=sys.stderr, flush=True)
+                close(app)
+                close(host)
+                app = host = None
         # Allow both the embed handshake and frontend first paint to finish.
         time.sleep(1.5)
         assert not windows(), "silent autostart showed a window with an embedded icon"
 
         def click(button="1", repeat="1"):
+            # The plug can be replaced while GTK finishes mapping the tray.
+            icon = wait_for(embedded, "XEmbed icon disappeared before a click", timeout=3)
             _, _, width, height = geometry(icon)
             xdo("mousemove", "--window", icon, str(width // 2), str(height // 2),
                 "click", "--repeat", repeat, "--delay", "65", button)
+            return icon
 
         if hidpi:
             click()
@@ -222,7 +279,7 @@ def test_xembed(binary, hidpi=False):
             wait_for(lambda: not window(True), "scaled XEmbed icon did not close the panel")
             return
 
-        click()
+        icon = click()
         panel = wait_for(lambda: window(True), "single left-click did not open the panel")
         x, y, width, _ = geometry(panel)
         tx, ty, tw, th = geometry(icon)
@@ -290,6 +347,7 @@ def test_xembed(binary, hidpi=False):
         close(app)
         close(host)
         close(watcher_process)
+        connection.close()
 
 
 if __name__ == "__main__":

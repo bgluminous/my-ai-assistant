@@ -1,7 +1,9 @@
 """Offline release integration tests; no compilation or real publishing."""
 import hashlib
+import importlib.util
 import json
 import os
+from itertools import count
 from pathlib import Path
 import runpy
 import shutil
@@ -9,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 PLATFORMS = ['windows-x64', 'macos-arm64', 'linux-x64']
@@ -106,7 +108,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(list(self.scratch.iterdir()), [], 'Temporary files must be cleaned')
         return result
 
-    def run_linux_window_smoke(self, search, *, expected=0, app=None, shorten_timeout=False):
+    def run_linux_window_smoke(self, search, *, expected=0, app=None, shorten_timeout=False, cleanup=None):
         stubs = {
             'openbox': 'exit 0\n',
             'xdotool': search,
@@ -119,6 +121,10 @@ class ReleaseTests(unittest.TestCase):
                                 'while [ ! -f window-closed ]; do sleep .05; done\n',
         }
         env = dict(self.env)
+        if cleanup:
+            (self.work / 'window-closed').unlink(missing_ok=True)
+            stubs['rm'] = ('[ "$#" -eq 3 ] || exit 2\n'
+                           'case "$3" in "$TMPDIR"/tmp.*) ;; *) exit 2 ;; esac\n' + cleanup)
         if shorten_timeout:
             result = subprocess.run([self.shell, '-c', 'command -v timeout'], cwd=self.work,
                                     env=env, capture_output=True, text=True, timeout=10, check=True)
@@ -171,6 +177,142 @@ exit 1
                                              app='echo "smoke fixture exited" >&2\nexit 7\n')
         self.assertIn('Application exited before a visible main window appeared', result.stderr)
         self.assertIn('smoke fixture exited', result.stderr)
+
+    def test_linux_window_smoke_disables_shader_cache_and_retries_a_busy_cleanup(self):
+        self.run_linux_window_smoke(
+            'printf "4194307\\n"\n',
+            app='test "$MESA_SHADER_CACHE_DISABLE" = true || exit 7\n'
+                'while [ ! -f window-closed ]; do sleep .05; done\n',
+            cleanup='''
+echo cleanup >> cleanup-attempts
+if [ ! -f busy ]; then
+    touch busy
+    echo "rm: cannot remove '$3/cache/mesa_shader_cache': Directory not empty" >&2
+    exit 1
+fi
+exec /usr/bin/rm "$@"
+''')
+        self.assertEqual((self.work / 'cleanup-attempts').read_text().splitlines(), ['cleanup'] * 2)
+
+    def test_linux_window_smoke_does_not_hide_cleanup_or_application_errors(self):
+        for message, attempts in [('Directory not empty', 5), ('Permission denied', 1)]:
+            with self.subTest(message=message):
+                (self.work / 'cleanup-attempts').write_text('')
+                result = self.run_linux_window_smoke(
+                    'printf "4194307\\n"\n', expected=1,
+                    cleanup=f'echo cleanup >> cleanup-attempts\n/usr/bin/rm "$@"\necho "{message}" >&2\nexit 1\n')
+                self.assertIn(message, result.stderr)
+                self.assertEqual(len((self.work / 'cleanup-attempts').read_text().splitlines()), attempts)
+        result = self.run_linux_window_smoke(
+            'printf "4194307\\n"\n', expected=7,
+            app='while [ ! -f window-closed ]; do sleep .05; done\nexit 7\n',
+            cleanup='if [ ! -f busy ]; then touch busy; echo "Directory not empty" >&2; exit 1; fi\n'
+                    'exec /usr/bin/rm "$@"\n')
+        self.assertNotIn('Directory not empty', result.stderr)
+
+    def tray_fixture(self):
+        # Load the real test on hosts without GTK, a session bus or an X server.
+        spec = importlib.util.spec_from_file_location('tray_smoke', self.work / 'ci/test-linux-tray.py')
+        tray = importlib.util.module_from_spec(spec)
+        bus, xlib = Mock(), Mock()
+        bus.service.Object = object
+        xlib.X.IsViewable = 2
+        xlib.error.BadWindow = type('BadWindow', (Exception,), {})
+        with patch.dict(sys.modules, {'dbus': bus, 'dbus.service': bus.service,
+                                      'dbus.mainloop.glib': Mock(), 'gi.repository': Mock(), 'Xlib': xlib}):
+            spec.loader.exec_module(tray)
+        tray.time = Mock()
+        tray.time.monotonic.side_effect = count()
+        tray.subprocess = Mock()
+        tray.subprocess.Popen.return_value.poll.return_value = None
+        tray.windows = Mock(return_value=[])
+        tray.geometry = Mock(return_value=(0, 0, 16, 16))
+        conn = tray.display.Display.return_value
+        conn.get_default_screen.return_value = 0
+        owner = Mock(id=80)
+        owner.get_attributes.return_value.map_state = 2
+        owner.get_wm_class.return_value = ('stalonetray', 'Stalonetray')
+        owner.query_tree.return_value.children = []
+        conn.get_selection_owner.return_value = owner
+        icon = Mock(id=90)
+        icon.get_wm_class.return_value = ('my-ai-assistant', 'My-ai-assistant')
+        icon.get_attributes.return_value.map_state = 2
+        return tray, conn, owner, icon
+
+    def test_linux_tray_waits_for_a_live_owner_and_rediscovers_nested_icons(self):
+        tray, conn, owner, icon = self.tray_fixture()
+        conn.get_selection_owner.return_value = 0
+        self.assertIsNone(tray.tray_window(conn, 7))
+        conn.get_selection_owner.return_value = owner
+        owner.get_attributes.return_value.map_state = 0
+        self.assertIsNone(tray.tray_window(conn, 7))
+        owner.get_attributes.return_value.map_state = 2
+        self.assertEqual(tray.tray_window(conn, 7), '0x50')
+        socket = Mock()
+        socket.get_wm_class.return_value = None
+        socket.query_tree.return_value.children = [icon]
+        owner.query_tree.side_effect = [tray.error.BadWindow(), Mock(children=[socket]), Mock(children=[socket])]
+        self.assertIsNone(tray.tray_window(conn, 7, icon=True))
+        icon.get_attributes.return_value.map_state = 0
+        icon.query_tree.return_value.children = []
+        self.assertIsNone(tray.tray_window(conn, 7, icon=True))
+        icon.get_attributes.return_value.map_state = 2
+        self.assertEqual(tray.tray_window(conn, 7, icon=True), '0x5a')
+
+    def test_linux_tray_retries_only_initial_docking_and_keeps_hidpi_checks(self):
+        tray, conn, owner, icon = self.tray_fixture()
+        host1, app1, host2, app2 = [Mock() for _ in range(4)]
+        for proc in (host1, app1, host2, app2):
+            proc.poll.return_value = None
+        tray.subprocess.Popen.side_effect = [host1, app1, host2, app2]
+        owner.query_tree.side_effect = lambda: Mock(children=[icon] if host1.wait.called else [])
+        tray.windows.side_effect = [[], [('panel', 480)], []]
+        with patch('sys.stderr'):
+            tray.test_xembed('/test-app', hidpi=True)
+        conn.intern_atom.assert_called_once_with('_NET_SYSTEM_TRAY_S0')
+        self.assertEqual(tray.subprocess.Popen.call_count, 4)
+        for call in tray.subprocess.Popen.call_args_list[1::2]:
+            self.assertEqual(call.kwargs['env']['GDK_SCALE'], '2')
+        self.assertEqual(tray.subprocess.run.call_count, 2)
+        for proc in (host1, app1, host2, app2):
+            proc.wait.assert_called_once()
+        conn.close.assert_called_once()
+
+    def test_linux_tray_interaction_failure_does_not_retry_startup(self):
+        tray, conn, owner, icon = self.tray_fixture()
+        # A plug replaced during the first paint must not receive the click.
+        old_icon = Mock(id=89)
+        old_icon.get_wm_class.return_value = icon.get_wm_class.return_value
+        old_icon.get_attributes.return_value.map_state = 2
+        owner.query_tree.side_effect = [Mock(children=[old_icon]), Mock(children=[icon])]
+        with self.assertRaisesRegex(tray.WaitTimeout, 'single left-click did not open'):
+            tray.test_xembed('/test-app')
+        self.assertEqual(tray.subprocess.Popen.call_count, 2)
+        self.assertEqual(tray.subprocess.Popen.call_args.kwargs['env']['GDK_SCALE'], '1')
+        tray.geometry.assert_called_once_with('0x5a')
+        conn.close.assert_called_once()
+
+    def test_linux_tray_persistent_docking_timeout_and_early_exit_still_fail(self):
+        tray, conn, _, _ = self.tray_fixture()
+        with patch('sys.stderr'), self.assertRaisesRegex(tray.WaitTimeout, 'not docked'):
+            tray.test_xembed('/test-app')
+        self.assertEqual(tray.subprocess.Popen.call_count, 4)
+        conn.close.assert_called_once()
+        tray, conn, _, _ = self.tray_fixture()
+        tray.subprocess.Popen.return_value.poll.return_value = 3
+        with self.assertRaisesRegex(RuntimeError, 'stalonetray exited with status 3'):
+            tray.test_xembed('/test-app')
+        self.assertEqual(tray.subprocess.Popen.call_count, 1)
+        conn.close.assert_called_once()
+        tray, conn, _, _ = self.tray_fixture()
+        host, app = Mock(), Mock()
+        host.poll.return_value = None
+        app.poll.return_value = 7
+        tray.subprocess.Popen.side_effect = [host, app]
+        with self.assertRaisesRegex(RuntimeError, 'application exited with status 7'):
+            tray.test_xembed('/test-app')
+        self.assertEqual(tray.subprocess.Popen.call_count, 2)
+        conn.close.assert_called_once()
 
     def gate(self, branch=None, expected=0, env=None):
         return self.run_sh('scripts/version-publish/check-version.sh', '--branch',
