@@ -354,6 +354,27 @@ test("OpenCode plans use official prices, Teams member count and payg without a 
     assert.equal(format.accountPlanInfo(account("o", "opencode", plan, extra)).monthlyUsd, expected, plan);
   }
 });
+test("OpenCode background completion changes only the visible workspace summary text", async () => {
+  const first = account("one", "opencode", "go");
+  const other = account("two", "opencode", "go");
+  const f = await fixture([first, other]);
+  f.api.choose(["one"]);
+  const agg = { ...scan(80).aggregate, source: "opencode", reconciliation: { state: "pending", checkId: 3 } };
+  f.api.renderCursorAccount(first, agg, Date.now());
+  const meta = f.el("#usage-meta");
+  const row = f.el("#usage-body").firstElementChild;
+  const publish = (accountId, checkId, state) => f.dispatch("opencode-reconciled", {
+    accountId, reconciliation: { state, checkId, date: "2026-12-23" },
+  });
+  publish("two", 5, "unavailable");
+  publish("one", 2, "different");
+  assert.match(meta.textContent, /正在后台核对官方汇总/);
+  publish("one", 3, "matched");
+  assert.match(meta.textContent, /Token 总量核对一致/);
+  assert.equal(f.el("#usage-body").firstElementChild, row);
+  assert.equal(f.calls.length, 0);
+});
+
 test("Cursor and OpenCode usage show equivalent costs while retaining coverage and reconciliation", async () => {
   const opencode = account("o", "opencode", "go-plus");
   const cursor = account("c", "cursor", null, { membershipType: "pro" });

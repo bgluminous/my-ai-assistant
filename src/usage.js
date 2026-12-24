@@ -49,6 +49,7 @@ import {
   USAGE_CACHE_ORIGIN,
   USAGE_LOCAL_CLEARED_EVENT,
   USAGE_PRICING_CHANGED_EVENT,
+  OPENCODE_CHECK_EVENT,
   CODEX_USAGE_CHANGED_EVENT,
   forgetUsageCacheFromEvent,
   usageRangeKey,
@@ -2245,20 +2246,26 @@ async function loadOverview(force, seq) {
   } else setStatus("warn", () => translate("usage.noUsageRecordsInThisDateRange"));
 }
 
+function openCodeMeta(account, agg) {
+  const first = agg.coverageStart ? new Date(agg.coverageStart).toLocaleString(locale()) : translate("usage.initialSyncIncomplete");
+  const coverage = agg.coverageGaps?.length ? translate("usage.historyHasGapsInThisRange") : "";
+  const check = agg.reconciliation;
+  const reconciliation = check?.state === "pending" ? translate("usage.checkingOfficialSummary")
+    : check?.state === "matched" ? translate("usage.officialModelTokenTotalsMatchForUtc", check.date)
+    : check?.state === "different" ? translate("usage.totalsDifferFromTheOfficialSummaryFor", check.date)
+    : check?.state === "unavailable" || check?.state === "incomplete"
+      ? translate("usage.officialSummaryComparisonTemporarilyUnavailable") : "";
+  return accountLabel(account) + " · " + rangeText() + translate("usage.workspaceUsageIncludesAllMembersAndService") + first
+    + coverage + reconciliation + translate("usage.theFirstSyncCoversThePast30");
+}
+
 function renderCursorAccount(account, agg, at) {
   account = getAccounts().find((a) => a.id === account.id) || account;
   if (account.kind === "opencode") {
-    const first = agg.coverageStart ? new Date(agg.coverageStart).toLocaleString(locale()) : translate("usage.initialSyncIncomplete");
-    const coverage = agg.coverageGaps?.length ? translate("usage.historyHasGapsInThisRange") : "";
-    const check = agg.reconciliation;
-    const reconciliation = check?.state === "matched" ? translate("usage.officialModelTokenTotalsMatchForUtc", check.date)
-      : check?.state === "different" ? translate("usage.totalsDifferFromTheOfficialSummaryFor", check.date)
-      : check?.state === "unavailable" ? translate("usage.officialSummaryComparisonTemporarilyUnavailable") : "";
     renderAggregate(agg, {
       openCodePerformance: mergeOpenCodePerformance([agg.modelPerformance]),
       plan: { monthlyUsd: accountPlanInfo(account).monthlyUsd, equivalentUsd: agg.totalEquivalentUsd },
-      metaText: accountLabel(account) + " · " + rangeText() + translate("usage.workspaceUsageIncludesAllMembersAndService") + first
-        + coverage + reconciliation + translate("usage.theFirstSyncCoversThePast30"),
+      metaText: openCodeMeta(account, agg),
       dailySources: [{ label: accountLabel(account), totalTokens: agg.totalTokens, daily: agg.daily || [], hourly: agg.hourly || [] }],
     });
     markUpdated(at);
@@ -2418,22 +2425,28 @@ function loadView(force) {
 }
 
 let manualRefresh = null;
+// 总览只并发加载两行。账户刷新可能先完成，尚未轮到的工作区也已安排全量同步。
+const manualOpenCodeIds = new Set();
 function refreshUsage() {
   if (manualRefresh) return manualRefresh;
   const initialSelection = selectionKey();
+  const active = isMergedView() ? activeSources() : {
+    cursorAccounts: currentAccount() ? [currentAccount()] : [],
+    localKeys: isLocalSelection() ? [selection] : [],
+  };
+  for (const account of active.cursorAccounts) {
+    if (account.kind === "opencode") manualOpenCodeIds.add(account.id);
+  }
   // 同步独立于当前来源和图表加载，状态由同步进度组件展示。
   void syncCodexUsage("manual");
   manualRefresh = loadView(true).finally(() => {
     manualRefresh = null;
+    manualOpenCodeIds.clear();
     if (initialSelection !== selectionKey()) {
       renderedFor = "";
       if (panelVisible) loadView(false);
     }
   });
-  const active = isMergedView() ? activeSources() : {
-    cursorAccounts: currentAccount() ? [currentAccount()] : [],
-    localKeys: isLocalSelection() ? [selection] : [],
-  };
   const kinds = new Set(active.localKeys.map((key) => LOCAL_SOURCES[key].tag));
   const ids = [...new Set([
     ...active.cursorAccounts.map((a) => a.id),
@@ -2630,6 +2643,7 @@ function prefetchUsageFor(accounts, { includeLocal = true, forceLocal = false } 
   };
   for (const a of accounts) {
     if (a.kind !== "cursor" && a.kind !== "opencode") continue;
+    if (a.kind === "opencode" && manualOpenCodeIds.has(a.id)) continue;
     const cached = cacheGetAgg(a.id, rangeKey());
     if (cached && Date.now() - cached.at < PREFETCH_MIN_AGE_MS) continue;
     // 预取只增量同步事件库（sync），不走「刷新」按钮的全量重拉
@@ -2791,6 +2805,14 @@ function applyCustomRange() {
 
 export function initUsage() {
   initSourceDisclosure();
+  window.addEventListener(OPENCODE_CHECK_EVENT, ({ detail }) => {
+    if (selection !== detail.accountId || renderedFor !== selectionKey() || !lastAggRender) return;
+    const account = currentAccount();
+    if (account?.kind !== "opencode" || lastAggRender.agg.reconciliation?.checkId > detail.reconciliation.checkId) return;
+    lastAggRender.agg.reconciliation = detail.reconciliation;
+    lastAggRender.opts.metaText = openCodeMeta(account, lastAggRender.agg);
+    el("#usage-meta").textContent = lastAggRender.opts.metaText;
+  });
   window.addEventListener("uilanguagechange", () => {
     rebuildChips();
     el("#usage-range-label").textContent = rangeText();

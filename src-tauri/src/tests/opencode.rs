@@ -114,6 +114,15 @@ fn fixture_transport() -> &'static Mutex<Option<Transport>> {
 pub(crate) fn set_transport(value: Option<Transport>) {
     *fixture_transport().lock().unwrap() = value;
 }
+
+// 仅暂停下一次官方汇总请求，便于在请求未完成时验证明细可读和后续刷新。
+static SUMMARY_GATE: Mutex<Option<Arc<tokio::sync::Barrier>>> = Mutex::new(None);
+pub(crate) fn hold_next_summary() -> Arc<tokio::sync::Barrier> {
+    let gate = Arc::new(tokio::sync::Barrier::new(2));
+    *SUMMARY_GATE.lock().unwrap() = Some(gate.clone());
+    gate
+}
+
 pub(crate) async fn transport(
     method: &str,
     path: &str,
@@ -126,6 +135,13 @@ pub(crate) async fn transport(
         .ok_or("test_transport_missing")?;
     // 让并发刷新确实重叠，而不是顺序完成。
     tokio::task::yield_now().await;
+    if path.starts_with("/api/usage/summary?") {
+        let gate = SUMMARY_GATE.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.wait().await;
+            gate.wait().await;
+        }
+    }
     handler(method, path, secret)
 }
 #[test]

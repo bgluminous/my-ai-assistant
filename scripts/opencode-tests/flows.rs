@@ -2,6 +2,9 @@ use crate::{accounts, opencode, opencode_local, settings, AppHandle};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 
+// OAuth 与用量命令共享传输夹具，同一时刻只能由一个用例安装。
+static TRANSPORT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn credential(workspace: &str) -> opencode::Credential {
     opencode::Credential {
         server: opencode::SERVER.into(),
@@ -34,6 +37,7 @@ fn add(id: &str, workspace: &str) -> String {
 
 #[tokio::test]
 async fn independent_sessions_refresh_once_and_switch_the_selected_native_workspace() {
+    let _transport = TRANSPORT.lock().await;
     let calls = Arc::new(Mutex::new(Vec::new()));
     let requests = calls.clone();
     opencode::tests::set_transport(Some(Arc::new(move |method, path, secret| {
@@ -515,6 +519,186 @@ async fn native_contract() {
     })
     .unwrap();
     drop(db);
+}
+
+#[tokio::test]
+async fn overlapping_usage_queries_share_downloads_but_keep_their_own_ranges_and_errors() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    let _transport = TRANSPORT.lock().await;
+    let root = tempfile::tempdir().unwrap();
+    let mut auth = credential("wrk_usage");
+    auth.expires_at += 3_600_000;
+    let id = accounts::save_opencode(&AppHandle, Some(&auth), "wrk_usage", "", "", None)
+        .unwrap().account.id;
+    let rounds = Arc::new(AtomicUsize::new(0));
+    let event_at = chrono::Utc::now().timestamp_millis() - 1000;
+    let checks = Arc::new(AtomicUsize::new(0));
+    let mut events = crate::check_events().subscribe();
+    let fail_checks = Arc::new(AtomicBool::new(false));
+    let unavailable = fail_checks.clone();
+    let fail = Arc::new(AtomicBool::new(false));
+    let (count, reconciled, offline) = (rounds.clone(), checks.clone(), fail.clone());
+    opencode::tests::set_transport(Some(Arc::new(move |method, path, _| {
+        assert_eq!(method, "GET");
+        let url = reqwest::Url::parse(&format!("https://example.invalid{path}")).unwrap();
+        let body = match url.path() {
+            "/api/orgs/current" => {
+                count.fetch_add(1, SeqCst);
+                json!({"org":{"id":"wrk_usage"},"role":"owner"})
+            }
+            "/api/request-logs" => {
+                // 独立分段可能有多页，按工作区校验次数统计真实下载轮数。
+                let query: std::collections::HashMap<_, _> = url.query_pairs().collect();
+                assert_eq!(query["limit"], "100");
+                if offline.load(SeqCst) { return Err("opencode_network_error".into()); }
+                let until = query["until"].parse::<i64>().unwrap();
+                let since = query["since"].parse::<i64>().unwrap();
+                if !(since..=until).contains(&event_at) {
+                    return Ok((200, json!({"until":until,"nextCursor":null,"items":[]})));
+                }
+                json!({"until":until,"nextCursor":null,"items":[{
+                    "category":"inference","provider":"opencode","product":"go",
+                    "id":"fixture","model":"model","startedAt":event_at,"inputTokens":42
+                }]})
+            }
+            "/api/usage/summary" => {
+                reconciled.fetch_add(1, SeqCst);
+                if unavailable.load(SeqCst) { return Err("opencode_network_error".into()); }
+                json!({"totalInputTokens":"0","totalOutputTokens":"0","totalCacheReadTokens":"0",
+                    "totalCacheWrite5mTokens":"0","totalCacheWrite1hTokens":"0"})
+            }
+            "/api/usage/cost-by-day" => json!([]),
+            "/api/usage/models" => json!({"items":[],"pageInfo":{"page":1,"pageCount":1}}),
+            _ => panic!("unexpected path"),
+        };
+        Ok((200, body))
+    })));
+    let fetch = |mode: &str, end| crate::opencode_store::opencode_usage_fetch(
+        AppHandle, id.clone(), None, end, Some(mode.to_string()), Some(0),
+    );
+    let scenario = crate::paths::ARCHIVE_DIR.scope(root.path().to_owned(), async {
+        let gate = opencode::tests::hold_next_summary();
+        let (full, small, second) = tokio::join!(biased;
+            fetch("full", None), fetch("sync", Some(1)), fetch("full", None)
+        );
+        let full = full.unwrap();
+        assert_eq!(full["agg"]["totalTokens"], 42.0);
+        assert_eq!(full["agg"]["reconciliation"]["state"], "pending");
+        assert_eq!(small.unwrap()["agg"]["totalTokens"], 0.0);
+        assert_eq!(second.unwrap()["agg"]["reconciliation"], full["agg"]["reconciliation"]);
+        gate.wait().await;
+        let read = fetch("read", None).await.unwrap();
+        assert_eq!(read["agg"]["totalTokens"], 42.0);
+        assert_eq!(read["agg"]["reconciliation"]["state"], "pending");
+        assert_eq!(checks.load(SeqCst), 0);
+        gate.wait().await;
+        let event = events.recv().await.unwrap();
+        assert_eq!(event["accountId"], id);
+        assert_eq!(event["workspaceId"], "wrk_usage");
+        assert_eq!(event["reconciliation"]["checkId"], full["agg"]["reconciliation"]["checkId"]);
+        assert_eq!(event["reconciliation"]["state"], "matched");
+        assert_eq!(fetch("read", None).await.unwrap()["agg"]["reconciliation"], event["reconciliation"]);
+        assert_eq!((rounds.load(SeqCst), checks.load(SeqCst)), (1, 1));
+
+        let (incremental, manual) = tokio::join!(biased; fetch("sync", None), fetch("full", None));
+        assert!(incremental.unwrap()["syncError"].is_null());
+        assert!(manual.unwrap()["syncError"].is_null());
+        events.recv().await.unwrap();
+        assert_eq!((rounds.load(SeqCst), checks.load(SeqCst)), (3, 2));
+
+        fail.store(true, SeqCst);
+        let (failed, waiting, read) = tokio::join!(biased;
+            fetch("full", None), fetch("sync", None), fetch("read", None)
+        );
+        for result in [failed, waiting] {
+            let entry = result.unwrap();
+            assert_eq!(entry["syncError"], "opencode_network_error");
+            assert_eq!(entry["agg"]["totalTokens"], 42.0);
+        }
+        assert!(read.unwrap()["syncError"].is_null());
+        assert_eq!(rounds.load(SeqCst), 4);
+        fail.store(false, SeqCst);
+        assert!(fetch("sync", None).await.unwrap()["syncError"].is_null());
+        assert_eq!(rounds.load(SeqCst), 5);
+        assert_eq!(checks.load(SeqCst), 2);
+
+        // 旧核对未完成时连续刷新。旧结果不能发布，中间批次合并到最后一次。
+        let gate = opencode::tests::hold_next_summary();
+        let first = fetch("full", None).await.unwrap();
+        gate.wait().await;
+        fetch("full", None).await.unwrap();
+        let newest = fetch("full", None).await.unwrap();
+        assert_ne!(first["agg"]["reconciliation"]["checkId"], newest["agg"]["reconciliation"]["checkId"]);
+        fail_checks.store(true, SeqCst);
+        gate.wait().await;
+        let failed = events.recv().await.unwrap();
+        assert_eq!(failed["reconciliation"]["checkId"], newest["agg"]["reconciliation"]["checkId"]);
+        assert_eq!(failed["reconciliation"]["state"], "unavailable");
+        assert_eq!(checks.load(SeqCst), 4);
+        let read = fetch("read", None).await.unwrap();
+        assert!(read["syncError"].is_null());
+        assert_eq!(read["syncedAt"], newest["syncedAt"]);
+        assert_eq!(read["agg"]["totalTokens"], 42.0);
+
+        // 归档恢复时作废旧核对，后续新请求仍能正常发布。
+        fail_checks.store(false, SeqCst);
+        let gate = opencode::tests::hold_next_summary();
+        fetch("full", None).await.unwrap();
+        gate.wait().await;
+        let backup = crate::opencode_store::export_archives().unwrap();
+        crate::opencode_store::import_archives(&backup).await.unwrap();
+        assert!(fetch("read", None).await.unwrap()["agg"]["reconciliation"].is_null());
+        let restored = fetch("full", None).await.unwrap();
+        gate.wait().await;
+        let event = events.recv().await.unwrap();
+        assert_eq!(event["reconciliation"]["checkId"], restored["agg"]["reconciliation"]["checkId"]);
+        assert_eq!(event["reconciliation"]["state"], "matched");
+        assert!(events.try_recv().is_err());
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(8), scenario).await.unwrap();
+    opencode::tests::set_transport(None);
+}
+
+#[tokio::test]
+async fn console_client_reuses_one_socket_until_proxy_changes_and_never_follows_redirects() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+    // 每个端口只接收一条连接。第二次 GET 只可能通过首条连接完成。
+    let serve = |replies: Vec<&'static str>| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            drop(listener);
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut reader = BufReader::new(stream);
+            for status in replies {
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" { break; }
+                }
+                write!(reader.get_mut(), "HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n").unwrap();
+            }
+        });
+        (url, server)
+    };
+    let (origin, direct) = serve(vec!["200 OK", "200 OK"]);
+    let (proxy, proxied) = serve(vec!["307 Temporary Redirect\r\nLocation: /elsewhere"]);
+    for (mode, url, expected) in [("direct", "", 200), ("direct", "", 200), ("custom", proxy.as_str(), 307)] {
+        settings::mutate(|s| {
+            s.proxy = crate::proxy::ProxyConfig { mode: mode.into(), url: url.into() };
+            Ok(())
+        }).unwrap();
+        let response = crate::http::private_client().unwrap().get(&origin)
+            .timeout(Duration::from_secs(5)).send().await.unwrap();
+        assert_eq!(response.status().as_u16(), expected);
+        response.bytes().await.unwrap();
+    }
+    direct.join().unwrap();
+    proxied.join().unwrap();
+    settings::mutate(|s| { s.proxy = Default::default(); Ok(()) }).unwrap();
 }
 
 #[test]

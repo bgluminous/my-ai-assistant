@@ -1308,6 +1308,7 @@
     "usage.noSourcesToAnalyze": "No sources to analyze.",
     "usage.noUsageFoundInLocalClaudeCode": "No usage found in local Claude Code session logs.",
     "usage.noUsageRecordsInThisDateRange": "No usage records in this date range.",
+    "usage.checkingOfficialSummary": ". Checking the official summary in the background",
     "usage.officialModelTokenTotalsMatchForUtc": ". Official model token totals match for {0} UTC",
     "usage.officialSummaryComparisonTemporarilyUnavailable": ". Official summary comparison temporarily unavailable",
     "usage.output": "Output",

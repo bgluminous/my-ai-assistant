@@ -1308,6 +1308,7 @@
     "usage.noSourcesToAnalyze": "没有可统计的来源。",
     "usage.noUsageFoundInLocalClaudeCode": "未在本地 Claude Code 会话日志中找到用量。",
     "usage.noUsageRecordsInThisDateRange": "该时间范围内没有用量记录。",
+    "usage.checkingOfficialSummary": "；正在后台核对官方汇总",
     "usage.officialModelTokenTotalsMatchForUtc": "；{0} UTC 的官方模型 Token 总量核对一致",
     "usage.officialSummaryComparisonTemporarilyUnavailable": "；官方汇总核对暂不可用",
     "usage.output": "输出",

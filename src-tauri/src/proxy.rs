@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use crate::settings;
 
 /// 代理配置。mode 取值："system"（跟随系统/环境变量）| "direct"（直连不使用代理）| "custom"（自定义地址）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProxyConfig {
     pub mode: String,

@@ -10,10 +10,27 @@ pub trait Emitter {
         Ok(())
     }
 }
-impl Emitter for AppHandle {}
+fn check_events() -> &'static tokio::sync::broadcast::Sender<serde_json::Value> {
+    static EVENTS: std::sync::OnceLock<tokio::sync::broadcast::Sender<serde_json::Value>> = std::sync::OnceLock::new();
+    EVENTS.get_or_init(|| tokio::sync::broadcast::channel(16).0)
+}
+impl Emitter for AppHandle {
+    fn emit<S: serde::Serialize + Clone>(&self, name: &str, payload: S) -> Result<(), String> {
+        let value = serde_json::to_value(payload).unwrap();
+        if name == "opencode-usage-changed" && value["reconciliation"].is_object() {
+            let _ = check_events().send(value);
+        }
+        Ok(())
+    }
+}
 pub mod async_runtime {
     pub fn spawn<F: std::future::Future + Send + 'static>(future: F) -> tokio::task::JoinHandle<F::Output>
-        where F::Output: Send + 'static { tokio::spawn(future) }
+        where F::Output: Send + 'static {
+        match crate::paths::app_dir() {
+            Some(dir) => tokio::spawn(crate::paths::ARCHIVE_DIR.scope(dir, future)),
+            None => tokio::spawn(future),
+        }
+    }
 
     pub fn spawn_blocking<F: FnOnce() -> R + Send + 'static, R: Send + 'static>(
         f: F,
@@ -41,6 +58,9 @@ mod linked_clients {
     pub fn lease(_: &str) -> Result<Lease,String> { Ok(Lease) }
 }
 mod paths {
+    tokio::task_local! {
+        pub static ARCHIVE_DIR: std::path::PathBuf;
+    }
     pub fn config_dir() -> Option<std::path::PathBuf> { None }
 
     pub fn home_dir() -> Option<std::path::PathBuf> {
@@ -50,7 +70,7 @@ mod paths {
         None
     }
     pub fn app_dir() -> Option<std::path::PathBuf> {
-        None
+        ARCHIVE_DIR.try_with(Clone::clone).ok()
     }
 }
 mod settings {

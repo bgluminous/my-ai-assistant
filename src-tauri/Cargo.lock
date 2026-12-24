@@ -2947,7 +2947,7 @@ dependencies = [
 
 [[package]]
 name = "my-ai-assistant"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "aes-gcm",
  "age",

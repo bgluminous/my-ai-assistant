@@ -1,4 +1,9 @@
 use super::*;
+use super::log_sync::{completed, plan, sync_pages, Plan, Sweep};
+
+fn full_plan(since: i64, until: i64) -> Plan {
+    Plan { since, until, sweep: Sweep::Full }
+}
 
 #[test]
 fn raw_bill_is_workspace_scoped_inclusive_and_preserves_unknown_costs() {
@@ -15,7 +20,7 @@ fn raw_bill_is_workspace_scoped_inclusive_and_preserves_unknown_costs() {
     save_page(&mut db, "wrk_a", &[first.clone(), last]).unwrap();
     save_page(&mut db, "wrk_b", &[first]).unwrap();
     assert_eq!(raw_bill(&db, "wrk_a", None, None).unwrap().coverage.synced_at, 0);
-    completed(&mut db, "wrk_a", 1000, 2001).unwrap();
+    completed(&mut db, "wrk_a", 1000, 2001, Sweep::Full).unwrap();
     db.pragma_update(None, "query_only", true).unwrap();
     let bill = raw_bill(&db, "wrk_a", Some(1000), Some(2000)).unwrap();
     assert_eq!(bill.total, 2);
@@ -45,7 +50,7 @@ fn opencode_failure_delete_rolls_back_archive_when_settings_or_sql_write_fails()
     let mut db = open_path(Path::new(":memory:")).unwrap();
     let row = parse_event(&event("kept", 1000), "wrk_a").unwrap().unwrap();
     save_page(&mut db, "wrk_a", &[row]).unwrap();
-    completed(&mut db, "wrk_a", 500, 2000).unwrap();
+    completed(&mut db, "wrk_a", 500, 2000, Sweep::Full).unwrap();
     db.execute("INSERT INTO checks VALUES('wrk_a','{}')", []).unwrap();
     let before = export_db(&db).unwrap();
 
@@ -61,7 +66,7 @@ fn opencode_failure_delete_rolls_back_archive_when_settings_or_sql_write_fails()
     db.execute_batch("DROP TRIGGER deny_delete;").unwrap();
 
     assert_eq!(remove_after_save_db(&mut db, "wrk_a", || Ok(42)).unwrap(), 42);
-    for table in ["events", "coverage", "sync", "checks"] {
+    for table in ["events", "coverage", "sync", "sync_sweeps", "timing_backfill", "checks"] {
         assert_eq!(db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     }
 }
@@ -86,7 +91,7 @@ fn opencode_failure_delete_commit_reports_saved_account_and_keeps_archive() {
 fn opencode_failure_backup_write_rolls_back_all_workspaces_and_can_retry() {
     let mut db = open_path(Path::new(":memory:")).unwrap();
     save_page(&mut db, "wrk_a", &[parse_event(&event("old", 900), "wrk_a").unwrap().unwrap()]).unwrap();
-    completed(&mut db, "wrk_a", 800, 950).unwrap();
+    completed(&mut db, "wrk_a", 800, 950, Sweep::Full).unwrap();
     let before = export_db(&db).unwrap();
     let row = parse_event(&event("new", 1000), "wrk_a").unwrap().unwrap();
     let timed_old = parse_event(&timed_request("old", 900), "wrk_a").unwrap().unwrap();
@@ -149,7 +154,7 @@ fn pagination_retries_update_events_but_do_not_advance_checkpoint() {
             .unwrap(),
         1
     );
-    completed(&mut db, "wrk_a", 500, 2000).unwrap();
+    completed(&mut db, "wrk_a", 500, 2000, Sweep::Full).unwrap();
     assert_eq!(watermark(&db, "wrk_a").unwrap(), 2000);
     let result = query_db(&db, "wrk_a", Some(500), Some(2000)).unwrap();
     assert_eq!(result["agg"]["totalTokens"], 105.0);
@@ -160,9 +165,9 @@ fn pagination_retries_update_events_but_do_not_advance_checkpoint() {
 #[test]
 fn overlapping_coverage_merges_but_offline_retention_gaps_remain_visible() {
     let mut db = open_path(Path::new(":memory:")).unwrap();
-    completed(&mut db, "wrk_a", 100, 200).unwrap();
-    completed(&mut db, "wrk_a", 150, 300).unwrap();
-    completed(&mut db, "wrk_a", 400, 500).unwrap();
+    completed(&mut db, "wrk_a", 100, 200, Sweep::Full).unwrap();
+    completed(&mut db, "wrk_a", 150, 300, Sweep::Full).unwrap();
+    completed(&mut db, "wrk_a", 400, 500, Sweep::Full).unwrap();
     assert_eq!(
         coverage(&db, "wrk_a").unwrap(),
         vec![(100, 300), (400, 500)]
@@ -181,7 +186,7 @@ fn range_queries_are_disjoint_and_workspace_isolated() {
         .unwrap()
         .unwrap();
     save_page(&mut db, "wrk_a", &[one, two]).unwrap();
-    completed(&mut db, "wrk_a", 1, 3000).unwrap();
+    completed(&mut db, "wrk_a", 1, 3000, Sweep::Full).unwrap();
     assert_eq!(
         query_db(&db, "wrk_a", Some(1000), Some(1999)).unwrap()["agg"]["totalTokens"],
         100.0
@@ -200,7 +205,7 @@ fn range_queries_are_disjoint_and_workspace_isolated() {
 async fn interrupted_pagination_retries_late_records_idempotently_before_committing_watermark() {
     let mut db = open_path(Path::new(":memory:")).unwrap();
     let mut page = 0;
-    let result = sync_pages(&mut db, "wrk_a", 500, 3000, |path| {
+    let result = sync_pages(&mut db, "wrk_a", full_plan(500, 3000), |path| {
         page += 1;
         let result = if page == 1 {
             Ok(json!({"items":[event("first",1000)],"nextCursor":"next","until":3000}))
@@ -215,7 +220,7 @@ async fn interrupted_pagination_retries_late_records_idempotently_before_committ
     assert_eq!(watermark(&db, "wrk_a").unwrap(), 0);
     assert!(coverage(&db, "wrk_a").unwrap().is_empty());
     page = 0;
-    sync_pages(&mut db, "wrk_a", 500, 3000, |_| {
+    sync_pages(&mut db, "wrk_a", full_plan(500, 3000), |_| {
         page += 1;
         std::future::ready(Ok(if page == 1 {
             json!({"items":[event("first",1000)],"nextCursor":"next","until":3000})
@@ -235,7 +240,7 @@ async fn interrupted_pagination_retries_late_records_idempotently_before_committ
 async fn cursor_expiry_restarts_once_and_cursor_cycles_never_mark_complete() {
     let mut db = open_path(Path::new(":memory:")).unwrap();
     let mut page = 0;
-    sync_pages(&mut db, "wrk_a", 100, 3000, |_| {
+    sync_pages(&mut db, "wrk_a", full_plan(100, 3000), |_| {
         page += 1;
         std::future::ready(match page {
             1 => Ok(json!({"items":[event("first",1000)],"nextCursor":"next","until":3000})),
@@ -246,7 +251,7 @@ async fn cursor_expiry_restarts_once_and_cursor_cycles_never_mark_complete() {
     .await
     .unwrap();
     assert_eq!(page, 3);
-    let result = sync_pages(&mut db, "wrk_a", 200, 4000, |_| {
+    let result = sync_pages(&mut db, "wrk_a", full_plan(200, 4000), |_| {
         std::future::ready(Ok(json!({"items":[],"nextCursor":"cycle","until":4000})))
     })
     .await;
@@ -257,12 +262,164 @@ async fn cursor_expiry_restarts_once_and_cursor_cycles_never_mark_complete() {
 fn initial_incremental_resync_and_offline_retention_use_correct_overlap() {
     let until = 100 * DAY;
     let mut db = open_path(Path::new(":memory:")).unwrap();
-    assert_eq!(sync_start(&db, "wrk_a", until, false).unwrap(), 70 * DAY);
-    completed(&mut db, "wrk_a", 90 * DAY, 99 * DAY).unwrap();
-    assert_eq!(sync_start(&db, "wrk_a", until, false).unwrap(), 97 * DAY);
-    assert_eq!(sync_start(&db, "wrk_a", until, true).unwrap(), 70 * DAY);
-    completed(&mut db, "wrk_b", 40 * DAY, 50 * DAY).unwrap();
-    assert_eq!(sync_start(&db, "wrk_b", until, false).unwrap(), 70 * DAY);
+    assert_eq!(plan(&db, "wrk_a", until, false).unwrap().since, 70 * DAY);
+    completed(&mut db, "wrk_a", 90 * DAY, 99 * DAY, Sweep::Full).unwrap();
+    assert_eq!(plan(&db, "wrk_a", until, false).unwrap().since, 70 * DAY);
+    assert_eq!(plan(&db, "wrk_a", until, true).unwrap().since, 70 * DAY);
+    completed(&mut db, "wrk_b", 40 * DAY, 50 * DAY, Sweep::Full).unwrap();
+    assert_eq!(plan(&db, "wrk_b", until, false).unwrap().since, 70 * DAY);
+}
+
+fn request_window(path: &str) -> (i64, i64, usize) {
+    let url = reqwest::Url::parse(&format!("https://example.invalid{path}")).unwrap();
+    let query: HashMap<_, _> = url.query_pairs().collect();
+    assert_eq!(query["limit"], "100");
+    (
+        query["since"].parse().unwrap(),
+        query["until"].parse().unwrap(),
+        query.get("cursor").map_or(0, |s| s.parse().unwrap()),
+    )
+}
+
+#[tokio::test]
+async fn parallel_ranges_keep_boundaries_identical_timestamps_and_uncached_rows() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let mut db = open_path(Path::new(":memory:")).unwrap();
+    // 每个时间点两条。分位点的两条都在相邻两段出现，分段中间另有本机缺失的记录。
+    let source: Vec<_> = (0..1000).map(|i| event(&format!("e{i}"), 1000 + i / 2)).collect();
+    let cached: Vec<_> = source
+        .iter()
+        .step_by(2)
+        .map(|row| parse_event(row, "wrk_a").unwrap().unwrap())
+        .collect();
+    save_page(&mut db, "wrk_a", &cached).unwrap();
+    let active = AtomicUsize::new(0);
+    let peak = AtomicUsize::new(0);
+    let mut requests = Vec::new();
+    sync_pages(&mut db, "wrk_a", full_plan(1000, 1499), |path| {
+        let (since, until, offset) = request_window(&path);
+        requests.push((since, until, offset));
+        let mut rows = source
+            .iter()
+            .filter(|r| (since..=until).contains(&r["startedAt"].as_i64().unwrap()))
+            .skip(offset);
+        let items: Vec<_> = rows.by_ref().take(100).collect();
+        let cursor = rows.next().map(|_| (offset + 100).to_string());
+        let response = json!({"items":items,"until":until,"nextCursor":cursor});
+        let (active, peak) = (&active, &peak);
+        async move {
+            peak.fetch_max(active.fetch_add(1, SeqCst) + 1, SeqCst);
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            active.fetch_sub(1, SeqCst);
+            Ok(response)
+        }
+    })
+    .await
+    .unwrap();
+    assert!((2..=4).contains(&peak.load(SeqCst)));
+    let mut ranges: Vec<_> = requests.iter().filter(|r| r.2 == 0).map(|r| (r.0, r.1)).collect();
+    ranges.sort_unstable();
+    assert_eq!(ranges, [(1000, 1125), (1125, 1250), (1250, 1375), (1375, 1499)]);
+    assert_eq!(requests.len(), 12);
+    let mut ids = HashSet::new();
+    visit_events(&db, "wrk_a", None, None, |row| {
+        ids.insert(row.id);
+    })
+    .unwrap();
+    assert_eq!(ids, (0..1000).map(|i| format!("e{i}")).collect());
+    assert_eq!(coverage(&db, "wrk_a").unwrap(), [(1000, 1499)]);
+}
+
+#[tokio::test]
+async fn failed_or_short_inner_range_cannot_advance_any_progress() {
+    let mut db = open_path(Path::new(":memory:")).unwrap();
+    let end = 100 * DAY;
+    let full = full_plan(end - 30 * DAY, end);
+    for fail in [true, false] {
+        let result = sync_pages(&mut db, "wrk_a", full, |path| {
+            let (_, until, _) = request_window(&path);
+            let inner = until < end;
+            std::future::ready(if inner && fail {
+                Err("opencode_http_429".into())
+            } else {
+                Ok(json!({"items":[], "until":until - i64::from(inner), "nextCursor":null}))
+            })
+        })
+        .await;
+        assert_eq!(
+            result.unwrap_err(),
+            if fail {
+                "opencode_http_429"
+            } else {
+                "opencode_cursor_changed"
+            }
+        );
+        assert_eq!(watermark(&db, "wrk_a").unwrap(), 0);
+        assert!(coverage(&db, "wrk_a").unwrap().is_empty());
+        assert!(needs_timing_backfill(&db, "wrk_a").unwrap());
+    }
+    // 保留期按本轮终点计算，最后一段只推进到官方实际确认的上界。
+    sync_pages(&mut db, "wrk_a", full, |path| {
+        let (_, until, _) = request_window(&path);
+        let bound = until.min(end - 1000);
+        std::future::ready(Ok(
+            json!({"items":[],"retentionDays":7,"until":bound,"nextCursor":null}),
+        ))
+    })
+    .await
+    .unwrap();
+    assert_eq!(coverage(&db, "wrk_a").unwrap(), [(end - 7 * DAY, end - 1000)]);
+    assert_eq!(watermark(&db, "wrk_a").unwrap(), end - 1000);
+}
+
+#[tokio::test]
+async fn short_sync_and_persistent_sweeps_pick_up_late_events_and_retry_without_gaps() {
+    const HOUR: i64 = DAY / 24;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("usage.sqlite");
+    let mut db = open_path(&path).unwrap();
+    let t = 100 * DAY;
+    completed(&mut db, "wrk_a", t - 30 * DAY, t, Sweep::Full).unwrap();
+    let recent = plan(&db, "wrk_a", t + 5 * HOUR, false).unwrap();
+    assert_eq!((recent.sweep, recent.since), (Sweep::Recent, t - HOUR / 2));
+    let late = t - 2 * DAY + 1;
+    let older = t - 10 * DAY;
+    let response = |request: String| {
+        let (since, until, _) = request_window(&request);
+        let rows: Vec<_> = [event("new", t + HOUR), event("late", late), event("older", older)]
+            .into_iter()
+            .filter(|row| (since..=until).contains(&row["startedAt"].as_i64().unwrap()))
+            .collect();
+        std::future::ready(Ok(json!({"items":rows,"until":until,"nextCursor":null})))
+    };
+    sync_pages(&mut db, "wrk_a", recent, response).await.unwrap();
+    assert_eq!(raw_bill(&db, "wrk_a", None, None).unwrap().total, 1);
+    drop(db);
+    let mut db = open_path(&path).unwrap();
+    let replay = plan(&db, "wrk_a", t + 6 * HOUR, false).unwrap();
+    assert_eq!((replay.sweep, replay.since), (Sweep::Replay, t - 2 * DAY));
+    db.execute_batch(
+        "CREATE TRIGGER deny BEFORE UPDATE ON sync_sweeps
+        BEGIN SELECT RAISE(ABORT,'fixture'); END;",
+    )
+    .unwrap();
+    assert!(sync_pages(&mut db, "wrk_a", replay, response).await.is_err());
+    assert_eq!(watermark(&db, "wrk_a").unwrap(), recent.until);
+    assert_eq!(coverage(&db, "wrk_a").unwrap(), [(t - 30 * DAY, recent.until)]);
+    db.execute_batch("DROP TRIGGER deny").unwrap();
+    let retry = plan(&db, "wrk_a", t + 7 * HOUR, false).unwrap();
+    assert_eq!((retry.sweep, retry.since), (Sweep::Replay, replay.since));
+    sync_pages(&mut db, "wrk_a", retry, response).await.unwrap();
+    assert_eq!(raw_bill(&db, "wrk_a", None, None).unwrap().total, 2);
+    let next = plan(&db, "wrk_a", t + 8 * HOUR, false).unwrap();
+    assert_eq!((next.sweep, next.since), (Sweep::Recent, retry.until - HOUR / 2));
+    let daily = plan(&db, "wrk_a", t + DAY, false).unwrap();
+    assert_eq!((daily.sweep, daily.since), (Sweep::Full, t - 29 * DAY));
+    sync_pages(&mut db, "wrk_a", daily, response).await.unwrap();
+    assert_eq!(raw_bill(&db, "wrk_a", None, None).unwrap().total, 3);
+    let backup = parse_archives(&export_db(&db).unwrap()).unwrap();
+    restore_archives(&mut db, backup).unwrap();
+    assert_eq!(plan(&db, "wrk_a", t + DAY + 1, false).unwrap().sweep, Sweep::Full);
 }
 
 fn timed_request(id: &str, started: i64) -> Value {
@@ -331,22 +488,22 @@ async fn legacy_archive_retries_full_timing_backfill_then_resumes_incremental_sy
     let backup = json!({"version":1,"workspaces":[{"workspaceId":"wrk_a","events":[old,expired],
         "coverage":[[start-DAY,last]],"syncedAt":last}]});
     restore_archives(&mut db, parse_archives(&backup).unwrap()).unwrap();
-    assert_eq!(sync_start(&db, "wrk_a", until, false).unwrap(), start);
+    assert_eq!(plan(&db, "wrk_a", until, false).unwrap().since, start);
     let timed = timed_request("same", last);
-    let result = sync_pages(&mut db, "wrk_a", start, until, |path| {
+    let result = sync_pages(&mut db, "wrk_a", full_plan(start, until), |path| {
         std::future::ready(if path.contains("cursor=more") { Err("interrupted".into()) }
             else { Ok(json!({"items":[timed],"nextCursor":"more","until":until})) })
     }).await;
     assert!(result.is_err());
-    assert_eq!(sync_start(&db, "wrk_a", until, false).unwrap(), start);
+    assert_eq!(plan(&db, "wrk_a", until, false).unwrap().since, start);
     assert_eq!(watermark(&db, "wrk_a").unwrap(), last);
     for _ in 0..2 {
-        sync_pages(&mut db, "wrk_a", start, until, |_| {
+        sync_pages(&mut db, "wrk_a", full_plan(start, until), |_| {
             std::future::ready(Ok(json!({"items":[timed],"nextCursor":null,"until":until})))
         }).await.unwrap();
     }
-    assert_eq!(sync_start(&db, "wrk_a", until, false).unwrap(), until - 2 * DAY);
-    assert_eq!(sync_start(&db, "wrk_other", until, false).unwrap(), start);
+    assert_eq!(plan(&db, "wrk_a", until, false).unwrap().since, until - DAY / 48);
+    assert_eq!(plan(&db, "wrk_other", until, false).unwrap().since, start);
     assert_eq!(raw_bill(&db, "wrk_a", None, None).unwrap().total, 2);
     assert_eq!(restore_archives(&mut db, parse_archives(&backup).unwrap()).unwrap(), 0);
     let stats = query_db(&db, "wrk_a", None, None).unwrap();
@@ -401,7 +558,7 @@ fn restore_combines_duplicate_backup_rows_before_requesting_a_backfill() {
     let timed = parse_event(&timed_request("same", started), "wrk_a").unwrap().unwrap();
     let backup = json!({"version":1,"workspaces":[{"workspaceId":"wrk_a","events":[legacy,timed,legacy],"coverage":[]}]});
     let mut db = open_path(Path::new(":memory:")).unwrap();
-    completed(&mut db, "wrk_a", started, now).unwrap();
+    completed(&mut db, "wrk_a", started, now, Sweep::Full).unwrap();
     save_page(&mut db, "wrk_b", &[legacy]).unwrap();
     assert_eq!(restore_archives(&mut db, parse_archives(&backup).unwrap()).unwrap(), 1);
     assert_eq!(restore_archives(&mut db, parse_archives(&backup).unwrap()).unwrap(), 0);
@@ -478,7 +635,7 @@ fn full_archive_backup_round_trip_merges_without_overwriting_newer_local_records
     let mut source = open_path(Path::new(":memory:")).unwrap();
     let row = parse_event(&event("a", 1000), "wrk_a").unwrap().unwrap();
     save_page(&mut source, "wrk_a", &[row.clone()]).unwrap();
-    completed(&mut source, "wrk_a", 500, 2000).unwrap();
+    completed(&mut source, "wrk_a", 500, 2000, Sweep::Full).unwrap();
     let backup = export_db(&source).unwrap();
     let mut restored = open_path(Path::new(":memory:")).unwrap();
     for (workspace, events, ranges) in parse_archives(&backup).unwrap() {

@@ -1,5 +1,5 @@
 use base64::Engine;
-use std::time::Duration;
+use std::{sync::Mutex, time::Duration};
 
 pub const UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36";
@@ -13,10 +13,22 @@ pub fn build_client(cfg: &crate::proxy::ProxyConfig) -> reqwest::Client {
         .unwrap_or_else(|_| reqwest::Client::new())
 }
 
-/// OAuth 凭据请求不跟随重定向，避免 307/308 将请求体里的 refresh token 转交其它站点。
+/// OpenCode 分页、对账和账户请求共用连接池，授权头与工作区仍由每次请求单独设置。
+/// 代理变更后新请求换池；已发出的请求持有原客户端，不受影响。
 pub fn private_client() -> Result<reqwest::Client, String> {
-    build_with_redirects(&crate::proxy::current(), reqwest::redirect::Policy::none())
-        .map_err(|_| "opencode_network_error".into())
+    static CLIENT: Mutex<Option<(crate::proxy::ProxyConfig, reqwest::Client)>> = Mutex::new(None);
+    let cfg = crate::proxy::current();
+    let mut cached = CLIENT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((previous, client)) = cached.as_ref() {
+        if previous == &cfg {
+            return Ok(client.clone());
+        }
+    }
+    // OAuth 不跟随重定向，避免 307/308 将 refresh token 转发到其它站点。
+    let client = build_with_redirects(&cfg, reqwest::redirect::Policy::none())
+        .map_err(|_| "opencode_network_error".to_string())?;
+    *cached = Some((cfg, client.clone()));
+    Ok(client)
 }
 
 fn build_with_redirects(

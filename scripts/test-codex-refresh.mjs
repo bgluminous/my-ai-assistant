@@ -317,6 +317,26 @@ test("merged statistics render local data before sync and merge both data notice
   assert.equal(f.calls.filter(c => c.cmd === "claude_scan_sessions").length, 1);
 });
 
+test("manual OpenCode refresh suppresses account prefetch even for workspaces waiting for a lane", async () => {
+  const accounts = ["a", "b", "c"].map(id => ({ id, token: "wrk_" + id, kind: "opencode", lastRefreshAt: 1 }));
+  const pending = deferred();
+  const f = await fixture("usage", { accounts, ipc: cmd => cmd === "opencode_usage_fetch" ? pending.promise : undefined });
+  await f.changeAccounts(accounts);
+  f.api.choose("all");
+  const refresh = f.api.refreshUsage();
+  await tick();
+  const requests = () => f.calls.filter(call => call.cmd === "opencode_usage_fetch").map(call => call.args);
+  assert.equal(requests().length, 2);
+  await f.changeAccounts(accounts.map(a => ({ ...a, lastRefreshAt: 2 })));
+  assert.equal(requests().length, 2);
+  pending.resolve({ agg: { ...scan().aggregate, modelPerformance: {} }, syncedAt: Date.now() });
+  await refresh;
+  assert.deepEqual(requests().map(a => [a.accountId, a.mode]), [["a", "full"], ["b", "full"], ["c", "full"]]);
+  await f.advance(61_000);
+  await f.changeAccounts(accounts.map(a => ({ ...a, lastRefreshAt: a.id === "c" ? 3 : 2 })));
+  assert.deepEqual(requests().map(a => a.mode), ["full", "full", "full", "sync"]);
+});
+
 test("tray model rows merge sources and retain both token and cost leaders without double counting", async () => {
   const costs = [10, 9, 8, 7, 6, 1, 50, 2];
   const models = costs.map((usd, i) => ({ model: "m" + i, totalTokens: 100 - 10 * i, equivalentUsd: usd }));

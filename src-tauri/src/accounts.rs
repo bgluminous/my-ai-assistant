@@ -1066,8 +1066,6 @@ pub async fn accounts_delete(
         });
     };
     let mut usage = "discarded";
-    let opencode_lock = crate::opencode_store::workspace_lock(&target.token);
-    let _opencode_guard = if target.kind == "opencode" { Some(opencode_lock.lock().await) } else { None };
     if keep_usage && target.kind == "cursor" {
         usage = match crate::usage_archive::retain_for_deleted(&target).await? {
             crate::usage_archive::Retained::Kept => "kept",
@@ -1079,7 +1077,11 @@ pub async fn accounts_delete(
         Ok(())
     });
     let data = if target.kind == "opencode" {
-        crate::opencode_store::remove_after_save(&target.token, save)?
+        let lock = crate::opencode_store::workspace_lock(&target.token);
+        let mut state = lock.lock().await;
+        let data = crate::opencode_store::remove_after_save(&target.token, save)?;
+        state.invalidate();
+        data
     } else {
         save()?
     };

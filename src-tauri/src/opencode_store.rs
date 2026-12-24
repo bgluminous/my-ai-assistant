@@ -8,16 +8,19 @@ use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
-    sync::{Arc, Mutex, OnceLock},
-    time::Duration,
+    sync::{atomic::{AtomicI64, Ordering}, Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter};
 
+#[path = "opencode_sync.rs"]
+mod log_sync;
 #[path = "opencode_timing.rs"]
 mod timing;
 use timing::{ModelPerformance, RequestTiming};
 
 const DAY: i64 = 86_400_000;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Event {
@@ -124,6 +127,7 @@ fn open_path(path: &Path) -> Result<Connection, String> {
         CREATE TABLE IF NOT EXISTS events(workspace TEXT NOT NULL,id TEXT NOT NULL,time INTEGER NOT NULL,data TEXT NOT NULL,PRIMARY KEY(workspace,id));
         CREATE INDEX IF NOT EXISTS opencode_event_time ON events(workspace,time);
         CREATE TABLE IF NOT EXISTS sync(workspace TEXT PRIMARY KEY,until_ms INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS sync_sweeps(workspace TEXT PRIMARY KEY,replay_ms INTEGER NOT NULL,full_ms INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS timing_backfill(workspace TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS checks(workspace TEXT PRIMARY KEY,data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS coverage(workspace TEXT NOT NULL,start_ms INTEGER NOT NULL,end_ms INTEGER NOT NULL,PRIMARY KEY(workspace,start_ms));")
@@ -177,14 +181,6 @@ fn coverage(db: &Connection, workspace: &str) -> Result<Vec<(i64, i64)>, String>
     rows.collect::<Result<Vec<_>, _>>()
         .map_err(|_| "opencode_archive_read_failed".into())
 }
-fn completed(db: &mut Connection, workspace: &str, start: i64, end: i64) -> Result<(), String> {
-    let tx = db.transaction().map_err(|_| "opencode_archive_write_failed")?;
-    complete_range(&tx, workspace, start, end)?;
-    tx.execute("INSERT OR IGNORE INTO timing_backfill(workspace) VALUES(?1)", [workspace])
-        .map_err(|_| "opencode_archive_write_failed")?;
-    tx.commit().map_err(|_| "opencode_archive_write_failed".into())
-}
-
 fn complete_range(db: &Connection, workspace: &str, start: i64, end: i64) -> Result<(), String> {
     let mut intervals = coverage(db, workspace)?;
     intervals.push((start, end));
@@ -210,26 +206,53 @@ fn complete_range(db: &Connection, workspace: &str, start: i64, end: i64) -> Res
     Ok(())
 }
 
-fn locks() -> &'static Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>> {
-    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
-    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+/// 仅合并等待同一工作区锁期间已完成的同步。归档按工作区共享，查询范围属于各调用方。
+struct SyncCompletion {
+    finished: Instant,
+    full: bool,
+    error: Option<String>,
 }
-pub fn workspace_lock(workspace: &str) -> Arc<tokio::sync::Mutex<()>> {
-    locks()
+
+#[derive(Clone)]
+struct CheckJob {
+    id: i64,
+    account_id: String,
+}
+
+#[derive(Default)]
+pub(crate) struct WorkspaceState {
+    last: Option<SyncCompletion>,
+    pending: Option<CheckJob>,
+    checking: bool,
+}
+
+impl WorkspaceState {
+    // 删除、恢复归档时作废旧结果。正在运行的任务返回后会检查最新批次。
+    pub(crate) fn invalidate(&mut self) {
+        self.last = None;
+        self.pending = None;
+    }
+
+    fn schedule_check(&mut self, account_id: String) -> bool {
+        static NEXT: AtomicI64 = AtomicI64::new(0);
+        let now = Utc::now().timestamp_millis();
+        let previous = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(now.max(n + 1)))
+            .expect("always assigns a reconciliation id");
+        self.pending = Some(CheckJob { id: now.max(previous + 1), account_id });
+        !std::mem::replace(&mut self.checking, true)
+    }
+}
+
+type WorkspaceLock = Arc<tokio::sync::Mutex<WorkspaceState>>;
+
+pub(crate) fn workspace_lock(workspace: &str) -> WorkspaceLock {
+    static LOCKS: OnceLock<Mutex<HashMap<String, WorkspaceLock>>> = OnceLock::new();
+    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .entry(workspace.into())
         .or_default()
         .clone()
-}
-
-fn sync_start(db: &Connection, workspace: &str, until: i64, full: bool) -> Result<i64, String> {
-    let oldest = until - 30 * DAY;
-    if full || needs_timing_backfill(db, workspace)? {
-        return Ok(oldest);
-    }
-    let last = watermark(db, workspace)?;
-    Ok(if last == 0 { oldest } else { (last - 2 * DAY).max(oldest) })
 }
 
 async fn sync(app: &AppHandle, id: &str, workspace: &str, full: bool) -> Result<(), String> {
@@ -243,89 +266,12 @@ async fn sync(app: &AppHandle, id: &str, workspace: &str, full: bool) -> Result<
     }
     let until = Utc::now().timestamp_millis();
     let mut db = open()?;
-    let since = sync_start(&db, workspace, until, full)?;
-    sync_pages(&mut db, workspace, since, until, |path| async move {
+    let plan = log_sync::plan(&db, workspace, until, full)?;
+    log_sync::sync_pages(&mut db, workspace, plan, |path| async move {
         opencode::account_get(app, id, &path).await
     })
     .await?;
     let _ = app.emit("opencode-usage-changed", json!({"workspaceId":workspace}));
-    Ok(())
-}
-
-async fn sync_pages<F, Fut>(
-    db: &mut Connection,
-    workspace: &str,
-    since: i64,
-    until: i64,
-    mut fetch: F,
-) -> Result<(), String>
-where
-    F: FnMut(String) -> Fut,
-    Fut: std::future::Future<Output = Result<Value, String>>,
-{
-    let mut coverage_start = since;
-    let mut bound = until;
-    let mut cursor = String::new();
-    let mut seen = HashSet::new();
-    let mut restarted = false;
-    loop {
-        let mut url = reqwest::Url::parse("https://opencode.ai/console/api/request-logs").unwrap();
-        url.query_pairs_mut()
-            .append_pair("category", "inference")
-            .append_pair("since", &since.to_string())
-            .append_pair("until", &bound.to_string())
-            .append_pair("limit", "100");
-        if !cursor.is_empty() {
-            url.query_pairs_mut().append_pair("cursor", &cursor);
-        }
-        let result = fetch(format!("/api/request-logs?{}", url.query().unwrap())).await;
-        let body = match result {
-            Err(e) if e == "opencode_http_409" && !restarted => {
-                restarted = true;
-                cursor.clear();
-                seen.clear();
-                continue;
-            }
-            other => other?,
-        };
-        let items = body["items"]
-            .as_array()
-            .ok_or("opencode_invalid_response")?;
-        if let Some(days) = body.get("retentionDays") {
-            let days = days
-                .as_i64()
-                .filter(|d| *d > 0 && *d <= 365)
-                .ok_or("opencode_invalid_response")?;
-            coverage_start = coverage_start.max(until - days * DAY);
-        }
-        let response_until = body["until"]
-            .as_i64()
-            .filter(|n| *n > since && *n <= until)
-            .ok_or("opencode_invalid_response")?;
-        if cursor.is_empty() {
-            bound = response_until;
-        } else if response_until != bound {
-            return Err("opencode_cursor_changed".into());
-        }
-        let mut rows = Vec::new();
-        for item in items {
-            if let Some(row) = parse_event(item, workspace)? {
-                if row.time >= since && row.time <= bound {
-                    rows.push(row);
-                }
-            }
-        }
-        // 每页原子更新；失败后重复下载安全，旧水位不动。
-        save_page(db, workspace, &rows)?;
-        match body.get("nextCursor") {
-            Some(Value::Null) => break,
-            Some(Value::String(next)) if !next.is_empty() && seen.insert(next.clone()) => {
-                cursor = next.clone()
-            }
-            _ => return Err("opencode_invalid_cursor".into()),
-        }
-    }
-    completed(db, workspace, coverage_start, bound)?;
     Ok(())
 }
 
@@ -550,38 +496,96 @@ pub async fn opencode_usage_fetch(
     mode: Option<String>,
     max_age_ms: Option<i64>,
 ) -> Result<Value, String> {
-    let _operation = crate::operations::begin()?;
+    let operation = crate::operations::begin()?;
     let account = accounts::account_snapshot(&account_id)?;
     if account.kind != "opencode" || !opencode::valid_workspace(&account.token) {
         return Err("not_opencode_account".into());
     }
     let lock = workspace_lock(&account.token);
-    let _guard = lock.lock().await;
+    let queued_at = Instant::now();
+    let mut state = lock.lock().await;
     let mode = mode.as_deref().unwrap_or("auto");
-    let refresh = {
-        let db = open()?;
-        mode != "read" && (mode == "full" || mode == "sync" || needs_timing_backfill(&db, &account.token)?
-            || Utc::now().timestamp_millis() - watermark(&db, &account.token)?
-                > max_age_ms.unwrap_or(300_000).clamp(0, 86_400_000))
+    let full = mode == "full";
+    // 全量能覆盖排队的增量，反过来仍要执行全量。只读请求不继承网络错误。
+    let shared = state.last.as_ref().filter(|run| {
+        mode != "read" && run.finished > queued_at && (!full || run.full)
+    });
+    let refresh = match mode {
+        "read" => false,
+        _ if shared.is_some() => false,
+        "full" | "sync" => true,
+        _ => {
+            let db = open()?;
+            needs_timing_backfill(&db, &account.token)?
+                || Utc::now().timestamp_millis() - watermark(&db, &account.token)?
+                    > max_age_ms.unwrap_or(300_000).clamp(0, 86_400_000)
+        }
     };
     let error = if refresh {
-        sync(&app, &account_id, &account.token, mode == "full")
-            .await
-            .err()
+        sync(&app, &account_id, &account.token, full).await.err()
     } else {
-        None
+        shared.and_then(|run| run.error.clone())
     };
-    if mode == "full" && error.is_none() {
-        let check = match reconcile(&app, &account_id, &account.token).await {
-            Ok(value) => value,
-            Err(e) => json!({"state":"unavailable","error":e,"at":Utc::now().timestamp_millis()}),
-        };
-        open()?.execute("INSERT INTO checks VALUES(?1,?2) ON CONFLICT(workspace) DO UPDATE SET data=excluded.data",
-            params![account.token,check.to_string()]).map_err(|_|"opencode_archive_write_failed")?;
-    }
     let mut result = query_db(&open()?, &account.token, start, end)?;
+    // 本地聚合期间也持有工作区锁，期间到达的请求同样可以复用本轮下载。
+    if refresh {
+        state.last = Some(SyncCompletion { finished: Instant::now(), full, error: error.clone() });
+    }
+    if refresh && full && error.is_none() && state.schedule_check(account_id) {
+        // 沿用当前操作的生命周期，安装更新前仍会等待后台写入结束。
+        tauri::async_runtime::spawn(async move {
+            let _operation = operation;
+            run_checks(&app, &account.token).await;
+        });
+    }
+    if let Some(job) = &state.pending {
+        result["agg"]["reconciliation"] = json!({"state":"pending","checkId":job.id});
+    }
     result["syncError"] = json!(error);
     Ok(result)
+}
+
+/// 一个工作区只有一个核对任务。网络请求期间不占用明细同步锁，连续刷新只保留最新批次。
+async fn run_checks(app: &AppHandle, workspace: &str) {
+    let lock = workspace_lock(workspace);
+    loop {
+        let job = {
+            let mut state = lock.lock().await;
+            let Some(job) = state.pending.clone() else {
+                state.checking = false;
+                return;
+            };
+            job
+        };
+        let mut check = match reconcile(app, &job.account_id, workspace).await {
+            Ok(value) => value,
+            Err(e) => json!({"state":"unavailable","error":e}),
+        };
+        let mut state = lock.lock().await;
+        if state.pending.as_ref().map(|next| next.id) != Some(job.id) {
+            continue;
+        }
+        state.pending = None;
+        state.checking = false;
+        if !accounts::account_snapshot(&job.account_id)
+            .is_ok_and(|a| a.kind == "opencode" && a.token == workspace)
+        {
+            return;
+        }
+        check["checkId"] = json!(job.id);
+        check["at"] = json!(Utc::now().timestamp_millis());
+        let saved = open().and_then(|db| {
+            db.execute("INSERT INTO checks VALUES(?1,?2) ON CONFLICT(workspace) DO UPDATE SET data=excluded.data",
+                params![workspace, check.to_string()]).map_err(|_| "opencode_archive_write_failed".to_string())
+        });
+        if let Err(error) = saved {
+            check = json!({"state":"unavailable","error":error,"checkId":job.id,"at":check["at"]});
+        }
+        let _ = app.emit("opencode-usage-changed", json!({
+            "workspaceId":workspace, "accountId":job.account_id, "reconciliation":check,
+        }));
+        return;
+    }
 }
 
 fn summary_tokens(value: &Value) -> Result<u64, String> {
@@ -616,7 +620,12 @@ async fn reconcile(app: &AppHandle, id: &str, workspace: &str) -> Result<Value, 
         .unwrap()
         .format("%Y-%m-%d")
         .to_string();
-    let local = query_db(&open()?, workspace, Some(start), Some(end - 1))?;
+    // 本地统计和覆盖范围来自同一个快照，发出网络请求前释放读事务。
+    let local = {
+        let mut db = open()?;
+        let snapshot = db.transaction().map_err(|_| "opencode_archive_read_failed")?;
+        query_db(&snapshot, workspace, Some(start), Some(end - 1))?
+    };
     if local["agg"]["coverageGaps"]
         .as_array()
         .is_none_or(|g| !g.is_empty())
@@ -696,7 +705,7 @@ fn remove_after_save_db<T>(db: &mut Connection, workspace: &str, save: impl FnOn
     let tx = db
         .transaction()
         .map_err(|_| "opencode_archive_write_failed")?;
-    for table in ["events", "sync", "timing_backfill", "coverage", "checks"] {
+    for table in ["events", "sync", "sync_sweeps", "timing_backfill", "coverage", "checks"] {
         tx.execute(
             &format!("DELETE FROM {table} WHERE workspace=?1"),
             [workspace],
@@ -817,7 +826,11 @@ pub async fn import_archives(value: &Value) -> Result<usize, String> {
     let locks: Vec<_> = workspaces.into_iter().map(workspace_lock).collect();
     let mut guards = Vec::new();
     for lock in &locks { guards.push(lock.lock().await); }
-    restore_archives(&mut open()?, parsed)
+    let count = restore_archives(&mut open()?, parsed)?;
+    for state in &mut guards {
+        state.invalidate();
+    }
+    Ok(count)
 }
 
 fn restore_archives(db: &mut Connection, archives: Vec<Archive>) -> Result<usize, String> {
@@ -868,6 +881,11 @@ fn restore_workspace(
         db.execute("DELETE FROM timing_backfill WHERE workspace=?1", [workspace])
             .map_err(|_| "opencode_archive_write_failed")?;
     }
+    // 备份的归档水位不证明本机已补查对应期间的迟到记录。
+    db.execute("DELETE FROM sync_sweeps WHERE workspace=?1", [workspace])
+        .map_err(|_| "opencode_archive_write_failed")?;
+    db.execute("DELETE FROM checks WHERE workspace=?1", [workspace])
+        .map_err(|_| "opencode_archive_write_failed")?;
     for (a, b) in ranges {
         complete_range(db, workspace, a, b)?;
     }

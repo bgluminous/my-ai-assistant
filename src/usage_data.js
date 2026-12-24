@@ -36,6 +36,20 @@ const inflight = new Map();
 const accountCacheRevisions = new Map();
 let cursorUsageFilters = new Map();
 let openCodeAccounts = [];
+// 核对属于整个工作区，多个时间范围共用。完成事件可能早于同步命令的返回。
+const openCodeChecks = new Map();
+export const OPENCODE_CHECK_EVENT = "opencode-reconciled";
+
+function applyOpenCodeCheck(accountId, agg) {
+  const latest = openCodeChecks.get(accountId);
+  const incoming = agg.reconciliation;
+  if (latest && (latest.checkId > (incoming?.checkId || 0)
+      || (latest.checkId === incoming?.checkId && latest.state !== "pending"))) {
+    agg.reconciliation = latest;
+  } else if (incoming?.checkId) {
+    openCodeChecks.set(accountId, incoming);
+  }
+}
 
 /** 每次账户列表变化时同步口径；主窗口与托盘都在读取聚合缓存前调用。 */
 export function syncCursorUsageFilters(accounts) {
@@ -173,11 +187,15 @@ export function getCachedAgg(accountId, rangeKey) {
   }
   if (!entry) {
     const stored = cacheLoad(`agg:${key}`);
-    if (stored && stored.ignoreApiModels === ignoreApiModels && stored.agg && Array.isArray(stored.agg.models)) {
+    // 同一窗口收到完成通知后仍可复用共享缓存。重启后则从归档重读，不能复活旧的核对中状态。
+    const check = stored?.agg?.reconciliation;
+    if (stored && stored.ignoreApiModels === ignoreApiModels && stored.agg && Array.isArray(stored.agg.models)
+        && (check?.state !== "pending" || openCodeChecks.get(accountId)?.checkId >= check.checkId)) {
       entry = stored;
       memAgg.set(key, entry);
     }
   }
+  if (entry?.agg?.source === "opencode") applyOpenCodeCheck(accountId, entry.agg);
   return entry;
 }
 
@@ -307,15 +325,20 @@ export function fetchOpenCodeAggregate(account, rangeKey, { start, end, force, f
   if (!force && !full && cached?.agg.modelPerformance && (archiveOnly || !cached.agg.timingBackfillPending)
       && isUsageCacheFresh(cached.at)) return Promise.resolve(cached);
   const mode = archiveOnly ? "read" : full ? "full" : force ? "sync" : "auto";
-  const inflightKey = "opencode:" + key + ":" + mode;
-  if (inflight.has(inflightKey)) return inflight.get(inflightKey);
   const revision = accountCacheRevisions.get(account.id) || 0;
+  const prefix = `opencode:${key}:${revision}:`;
+  // 同一统计范围可复用更完整的在途同步。只读请求保持独立，手动全量不降为增量。
+  if (mode !== "read" && inflight.has(prefix + "full")) return inflight.get(prefix + "full");
+  if (mode === "auto" && inflight.has(prefix + "sync")) return inflight.get(prefix + "sync");
+  const inflightKey = prefix + mode;
+  if (inflight.has(inflightKey)) return inflight.get(inflightKey);
   const promise = withTimeout(invoke("opencode_usage_fetch", {
     accountId: account.id, start: start ?? null, end: end ?? null,
     mode, maxAgeMs: ttlMs,
   }), "opencode_usage_fetch").then(result => {
     const entry = { agg: result.agg, at: Number(result.syncedAt) || 0, queryEnd: end ?? null, ignoreApiModels: false };
     if (revision === (accountCacheRevisions.get(account.id) || 0)) {
+      applyOpenCodeCheck(account.id, entry.agg);
       memAgg.set(key, entry);
       cacheStore("agg:" + key, entry);
     }
@@ -612,6 +635,7 @@ export const peekClaudeScanSeries = claudeScan.peekSeries;
 export const fetchClaudeScan = claudeScan.fetch;
 
 export function purgeAccountCache(accountId) {
+  openCodeChecks.delete(accountId);
   // 连续开关后即便又回到原状态，也不能让清理前的在途请求恢复旧统计。
   accountCacheRevisions.set(accountId, (accountCacheRevisions.get(accountId) || 0) + 1);
   const memPrefix = `${accountId}:`;
@@ -638,6 +662,7 @@ function aggAccountIdFromMemKey(key) {
 
 export function purgeMissingAccounts(list) {
   const ids = new Set((list || []).map((a) => a.id));
+  for (const id of openCodeChecks.keys()) if (!ids.has(id)) openCodeChecks.delete(id);
   for (const key of [...memAgg.keys()]) {
     if (!ids.has(aggAccountIdFromMemKey(key))) memAgg.delete(key);
   }
@@ -749,6 +774,17 @@ export function mergeOpenCodePerformance(workspaces) {
 
 // 恢复归档后既有账户 ID 不变，也必须丢弃旧聚合；正常分页同步由其调用者写入新缓存。
 listen("opencode-usage-changed", event => {
-  if (event.payload?.workspaceId) return;
+  const { workspaceId, accountId, reconciliation } = event.payload || {};
+  if (workspaceId) {
+    if (!reconciliation?.checkId || !openCodeAccounts.some(a => a.id === accountId && a.token === workspaceId)) return;
+    if (openCodeChecks.get(accountId)?.checkId > reconciliation.checkId) return;
+    openCodeChecks.set(accountId, reconciliation);
+    // 只改核对状态，保留用量、查询范围和缓存时间，不启动新的统计。
+    for (const [key, entry] of memAgg) {
+      if (aggAccountIdFromMemKey(key) === accountId) applyOpenCodeCheck(accountId, entry.agg);
+    }
+    window.dispatchEvent(new CustomEvent(OPENCODE_CHECK_EVENT, { detail: { accountId, reconciliation } }));
+    return;
+  }
   for (const account of openCodeAccounts) purgeAccountCache(account.id);
 }).catch(() => {});

@@ -68,6 +68,24 @@ test("OpenCode cache is reused by account and date; other workspaces remain isol
   assert.equal(calls[0].cmd, "opencode_usage_fetch");
   assert.equal("token" in calls[0].args, false);
 });
+test("full sync covers pending incremental requests only for the same account, range and revision", async () => {
+  const modes = [];
+  const f = await fixture(async (_, args) => { modes.push(args.mode); return result(11); });
+  const fetch = (options, key = "all") => f.api.fetchOpenCodeAggregate(account, key, options);
+  const full = fetch({ full: true });
+  assert.equal(fetch({ force: true }), full);
+  assert.equal(fetch({}), full);
+  const read = fetch({ archiveOnly: true });
+  const other = fetch({ force: true }, "today");
+  const another = f.api.fetchOpenCodeAggregate({ ...account, id: "second" }, "all", { force: true });
+  f.api.purgeAccountCache(account.id);
+  const retry = fetch({ force: true });
+  const manual = fetch({ full: true });
+  assert.deepEqual(modes, ["full", "read", "sync", "sync", "sync", "full"]);
+  await Promise.all([full, read, other, another, retry, manual]);
+  await fetch({ force: true });
+  assert.equal(modes.length, 7);
+});
 test("failed sync keeps the newest partial archive while preserving its old watermark", async () => {
   let value = result(10, 1000);
   const f = await fixture(async () => value);
@@ -83,6 +101,44 @@ test("backup restore purges old aggregates while normal sync notices preserve fr
   await f.api.fetchCursorAggregate(account, "all");
   f.change({ workspaceId: "wrk_fixture" });assert.ok(f.api.getCachedAgg("open", "all"));
   f.change({});assert.equal(f.api.getCachedAgg("open", "all"), null);
+});
+test("background checks update all ranges without another fetch or a newer usage timestamp", async () => {
+  let calls = 0;
+  const f = await fixture(async () => {
+    const value = result(++calls, 2000);
+    value.agg.reconciliation = { state: "pending", checkId: 2 };
+    return value;
+  });
+  f.api.syncCursorUsageFilters([account]);
+  const a = await f.api.fetchOpenCodeAggregate(account, "all", { full: true });
+  const b = await f.api.fetchOpenCodeAggregate(account, "today:2026-12-24", { archiveOnly: true });
+  const publish = (checkId, state, workspaceId = account.token) =>
+    f.change({ accountId: account.id, workspaceId, reconciliation: { state, checkId } });
+  publish(1, "different");
+  publish(3, "different", "another");
+  assert.equal(a.agg.reconciliation.state, "pending");
+  publish(2, "matched");
+  assert.equal(a.agg.reconciliation.state, "matched");
+  assert.equal(b.agg.reconciliation.state, "matched");
+  f.api.forgetUsageCacheFromEvent(f.api.USAGE_CACHE_PREFIX + "agg:open:all");
+  assert.equal(f.api.getCachedAgg(account.id, "all").agg.reconciliation.state, "matched");
+  assert.equal(a.at, 2000);
+  assert.equal(b.agg.totalTokens, 2);
+  assert.equal(calls, 2);
+  f.change({});
+  assert.equal(f.api.getCachedAgg(account.id, "all"), null);
+});
+test("a completion event arriving before the full response wins over pending", async () => {
+  let resolve;
+  const f = await fixture(() => new Promise(done => { resolve = done; }));
+  f.api.syncCursorUsageFilters([account]);
+  const fetching = f.api.fetchOpenCodeAggregate(account, "all", { full: true });
+  f.change({ workspaceId: account.token, accountId: account.id, reconciliation: { state: "unavailable", checkId: 8 } });
+  const value = result(77);
+  value.agg.reconciliation = { state: "pending", checkId: 8 };
+  resolve(value);
+  assert.equal((await fetching).agg.reconciliation.state, "unavailable");
+  assert.equal(f.api.getCachedAgg(account.id, "all").agg.totalTokens, 77);
 });
 test("late responses after account removal cannot refill shared caches", async () => {
   let finish;
