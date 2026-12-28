@@ -412,14 +412,14 @@ impl Store {
     }
     pub fn pending(&self, profile: &str) -> Result<Vec<WireRecord>> {
         let sql = if self.compact {
-            format!("WITH pending(pk) AS MATERIALIZED (SELECT r.pk {})
-            SELECT lower(hex(r.wire)),r.body FROM pending p CROSS JOIN usage_record r ON r.pk=p.pk ORDER BY r.wire LIMIT 500", compact::PENDING)
+            // 按本机索引取满一批即停，避免每次确认后重新物化并排序全部待传正文。
+            format!("SELECT lower(hex(r.wire)),r.body {} ORDER BY r.pk LIMIT ?2", compact::PENDING)
         } else {
-            "SELECT id,body FROM local_records WHERE NOT EXISTS (SELECT 1 FROM acks WHERE profile=?1 AND acks.id=local_records.id) ORDER BY id LIMIT 500".into()
+            "SELECT id,body FROM local_records WHERE NOT EXISTS (SELECT 1 FROM acks WHERE profile=?1 AND acks.id=local_records.id) ORDER BY id LIMIT ?2".into()
         };
         let mut stmt = self.db.prepare(&sql).map_err(db_err)?;
         let rows = stmt
-            .query_map([profile], |r| {
+            .query_map(params![profile, MAX_RECORDS as i64], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })
             .map_err(db_err)?;

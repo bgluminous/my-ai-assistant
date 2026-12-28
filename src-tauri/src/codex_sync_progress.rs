@@ -1,4 +1,4 @@
-use super::{PerformanceStream, SyncPhase, SyncProgress, TierStream, MAX_RECORDS};
+use super::{PerformanceStream, SyncPhase, SyncProgress, TierStream};
 use serde::Serialize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -105,10 +105,11 @@ impl DownloadProgress {
         filtered: bool,
         more: bool,
         metrics: Option<PageMetrics>,
+        page_limit: usize,
     ) {
         let returned = (received + devices) as u64;
         let next = metrics.and_then(|m| {
-            if m.processed > MAX_RECORDS as u64
+            if m.processed > page_limit as u64
                 || m.processed < returned
                 || (!filtered && m.processed != returned)
                 || (more && m.processed == 0)

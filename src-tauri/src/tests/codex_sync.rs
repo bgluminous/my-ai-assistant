@@ -134,7 +134,7 @@ impl Transport for Center {
         if start > 0 && std::mem::take(&mut *self.fail_page.borrow_mut()) {
             return Err("sync_network".into());
         }
-        let next = (start + MAX_RECORDS).min(upper);
+        let next = (start + h.page_limit(USAGE_PAGE)).min(upper);
         let mut records = Vec::new();
         let mut devices = Vec::new();
         for change in &self.changes.borrow()[start..next] {
@@ -954,6 +954,40 @@ fn http_contract_auth_paths_payload_and_opaque_cursor() {
             ("cursor".into(), "opaque+/?=".into()),
         ])
     );
+}
+
+#[test]
+fn large_pages_are_negotiated_for_usage_tiers_and_performance() {
+    let mut h = Center::new().info.into_inner();
+    for large in [false, true] {
+        if large {
+            h.capabilities.push(LARGE_DOWNLOAD_PAGES.into());
+        }
+        let (t, server) = http_once(http_ok(
+            r#"{"spaceId":"space","epoch":"epoch","records":[],"devices":[],"nextCursor":"next","hasMore":false}"#,
+        ));
+        tauri::async_runtime::block_on(t.changes(&h, None, None)).unwrap();
+        let request = server.join().unwrap();
+        assert!(request.contains(if large { "limit=2500 " } else { "limit=500 " }));
+        assert!(request.to_ascii_lowercase().contains("gzip"));
+        for tier in [true, false] {
+            let items = if tier { "tiers" } else { "samples" };
+            let (t, server) = http_once(http_ok(&format!(
+                r#"{{"spaceId":"space","epoch":"epoch","{items}":[],"nextCursor":"next","hasMore":false}}"#
+            )));
+            if tier {
+                tauri::async_runtime::block_on(t.tier_changes(&h, TierStream::Sampling, Some("next"))).unwrap();
+            } else {
+                tauri::async_runtime::block_on(t.performance_changes(&h, PerformanceStream::ModelOutput, Some("next"))).unwrap();
+            }
+            let request = server.join().unwrap();
+            assert!(request.contains("cursor=next"));
+            assert_eq!(request.contains("limit=5000&"), large);
+            if !large {
+                assert!(!request.contains("limit="));
+            }
+        }
+    }
 }
 
 #[test]

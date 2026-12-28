@@ -223,6 +223,11 @@ Choose **Quit** from the tray menu to exit.
     filtered, processed changes include skipped records. Only received records count as downloaded.
     The tray hides the progress display five seconds after a successful sync.
 
+  - The first sync downloads your full history. Compatible servers can return up to 2,500 usage
+    changes or 5,000 tier or performance entries per page. Pages may end earlier to stay within
+    1 MiB of uncompressed data. Older servers keep the 500-entry limit. Interrupted downloads
+    resume from the last saved page.
+
   - If the sync account is disabled, automatic sync pauses. After the administrator re-enables the
     account, select **Refresh** on the **Usage** page to resume syncing.
   - If the administrator resets the sync key, enter the new key on every device using that sync

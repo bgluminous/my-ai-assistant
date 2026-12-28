@@ -248,7 +248,8 @@ impl Store {
         let sql = format!("INSERT OR IGNORE INTO {acks}(profile,id,tier) VALUES (?1,?2,?3)");
         let tx = self.db.transaction().map_err(db_err)?;
         for fact in facts {
-            tx.execute(&sql, params![profile, fact.record_id, fact.tier.as_str()])
+            tx.prepare_cached(&sql).map_err(db_err)?
+                .execute(params![profile, fact.record_id, fact.tier.as_str()])
                 .map_err(db_err)?;
         }
         tx.commit().map_err(db_err)
@@ -301,7 +302,8 @@ impl Store {
                 continue;
             }
             received += 1;
-            tx.execute(&sql, params![profile, fact.record_id, fact.tier.as_str()])
+            tx.prepare_cached(&sql).map_err(db_err)?
+                .execute(params![profile, fact.record_id, fact.tier.as_str()])
                 .map_err(db_err)?;
         }
         tx.execute("INSERT INTO meta(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",

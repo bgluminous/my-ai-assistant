@@ -570,6 +570,10 @@ pub struct Handshake {
     pub deleted_device_ids: Vec<String>,
 }
 const DEVICE_STATUS: &str = "device-status-v2";
+const LARGE_DOWNLOAD_PAGES: &str = "large-download-pages-v1";
+// 用量带完整来源和 Token 明细，约 2500 条就接近 1 MiB。小记录可用更大的页。
+const USAGE_PAGE: usize = 2500;
+const STREAM_PAGE: usize = 5000;
 const SERVICE_TIERS: &str = "service-tiers-v1";
 const SERVICE_TIER_SAMPLES: &str = "service-tier-samples-v1";
 impl TierStream {
@@ -582,6 +586,14 @@ impl TierStream {
 }
 const EXCLUDE_DEVICE_RECORDS: &str = "exclude-device-records-v1";
 impl Handshake {
+    fn page_limit(&self, requested: usize) -> usize {
+        if self.capabilities.iter().any(|c| c == LARGE_DOWNLOAD_PAGES) {
+            requested
+        } else {
+            MAX_RECORDS
+        }
+    }
+
     fn can_filter(&self) -> bool {
         self.capabilities.iter().any(|c| c == EXCLUDE_DEVICE_RECORDS)
     }
@@ -773,9 +785,13 @@ impl HttpTransport {
         h: &Handshake,
         cursor: Option<&str>,
     ) -> reqwest::RequestBuilder {
-        let req = self
+        let mut req = self
             .request(reqwest::Method::GET, path)
             .query(&[("spaceId", &h.space_id), ("epoch", &h.epoch)]);
+        let limit = h.page_limit(STREAM_PAGE);
+        if limit > MAX_RECORDS {
+            req = req.query(&[("limit", limit)]);
+        }
         match cursor {
             Some(c) => req.query(&[("cursor", c)]),
             None => req,
@@ -840,8 +856,7 @@ impl Transport for HttpTransport {
         let mut req = self.request(reqwest::Method::GET, "changes").query(&[
             ("spaceId", h.space_id.as_str()),
             ("epoch", h.epoch.as_str()),
-            ("limit", "500"),
-        ]);
+        ]).query(&[("limit", h.page_limit(USAGE_PAGE))]);
         if let Some(c) = cursor {
             req = req.query(&[("cursor", c)]);
         }
@@ -943,15 +958,21 @@ async fn exchange_progress<T: Transport>(
     }
     let mut sent_metadata = false;
     let mut uploaded = 0;
+    let mut total = 0;
     loop {
-        let DbReply::Count(pending) = db(DbAction::PendingCount)? else {
+        let DbReply::Pending(records) = db(DbAction::Pending)? else {
             return Err("sync_protocol_invalid".into());
         };
-        let total = uploaded + pending;
+        // 不满一批就是全部待传记录。满批触及预计总量时再核对，避免并发采集让进度提前到顶。
+        if records.len() < MAX_RECORDS {
+            total = uploaded + records.len();
+        } else if uploaded + records.len() >= total {
+            let DbReply::Count(pending) = db(DbAction::PendingCount)? else {
+                return Err("sync_protocol_invalid".into());
+            };
+            total = uploaded + pending.max(records.len());
+        }
         progress(ExchangeProgress::Uploading { uploaded, total })?;
-        let DbReply::Pending(mut records) = db(DbAction::Pending)? else {
-            return Err("sync_protocol_invalid".into());
-        };
         if records.is_empty() && sent_metadata {
             break;
         }
@@ -964,16 +985,17 @@ async fn exchange_progress<T: Transport>(
             device: device.clone(),
             records: Vec::new(),
         };
-        for r in records.drain(..) {
-            payload.records.push(r);
-            if serde_json::to_vec(&payload)
-                .map_err(|_| "sync_invalid_record")?
-                .len()
-                > MAX_BYTES
-            {
-                payload.records.pop();
+        // 空封装已包含 []，随后只累计每条记录本身及逗号，避免反复序列化整批。
+        let mut buf = serde_json::to_vec(&payload).map_err(|_| "sync_invalid_record")?;
+        let mut bytes = buf.len();
+        for record in records {
+            buf.clear();
+            serde_json::to_writer(&mut buf, &record).map_err(|_| "sync_invalid_record")?;
+            bytes += buf.len() + usize::from(!payload.records.is_empty());
+            if bytes > MAX_BYTES {
                 break;
             }
+            payload.records.push(record);
         }
         if had_records && payload.records.is_empty() {
             return Err("sync_invalid_record".into());
@@ -997,10 +1019,7 @@ async fn exchange_progress<T: Transport>(
         let count = payload.records.len();
         db(DbAction::Ack(payload.records))?;
         uploaded += count;
-        progress(ExchangeProgress::Uploading {
-            uploaded,
-            total: total.max(uploaded),
-        })?;
+        progress(ExchangeProgress::Uploading { uploaded, total })?;
         sent_metadata = true;
     }
     download_pages(transport, &h, Some(&device.device_id), &mut db, progress, &mut downloaded).await?;
@@ -1089,7 +1108,8 @@ async fn exchange_tiers<T: Transport>(
     loop {
         let page = transport.tier_changes(h, stream, cursor.as_deref()).await?;
         check(&page.batch)?;
-        if page.batch.tiers.len() > MAX_RECORDS
+        let limit = h.page_limit(STREAM_PAGE);
+        if page.batch.tiers.len() > limit
             || page.next_cursor.is_empty()
             || page.next_cursor.len() > 4096
             || (page.has_more
@@ -1108,7 +1128,7 @@ async fn exchange_tiers<T: Transport>(
             result = db(DbAction::TierPage(stream, page, usage_caught_up))?;
         }
         let DbReply::Count(received) = result else { return Err("sync_protocol_invalid".into()) };
-        counts.saved(received, 0, h.supports_deletion() || received < returned, more, metrics);
+        counts.saved(received, 0, h.supports_deletion() || received < returned, more, metrics, limit);
         progress(ExchangeProgress::StreamDownload {
             stream: channel,
             counts,
@@ -1177,7 +1197,8 @@ async fn exchange_performance<T: Transport>(
         if page.batch.space_id != h.space_id || page.batch.epoch != h.epoch {
             return Err("sync_reset_required".into());
         }
-        if page.batch.samples.len() > MAX_RECORDS
+        let limit = h.page_limit(STREAM_PAGE);
+        if page.batch.samples.len() > limit
             || page.next_cursor.is_empty()
             || page.next_cursor.len() > 4096
             || (page.has_more
@@ -1192,7 +1213,7 @@ async fn exchange_performance<T: Transport>(
             page.batch.samples,
             page.next_cursor,
         ))? else { return Err("sync_protocol_invalid".into()) };
-        counts.saved(received, 0, h.supports_deletion() || received < returned, page.has_more, page.metrics);
+        counts.saved(received, 0, h.supports_deletion() || received < returned, page.has_more, page.metrics, limit);
         progress(ExchangeProgress::StreamDownload {
             stream: channel,
             counts,
@@ -1234,7 +1255,8 @@ async fn download_pages<T: Transport>(
         if page.space_id != h.space_id || page.epoch != h.epoch {
             return Err("sync_reset_required".into());
         }
-        if page.records.len() + page.devices.len() > MAX_RECORDS
+        let limit = h.page_limit(USAGE_PAGE);
+        if page.records.len() + page.devices.len() > limit
             || exclude_device_id.is_some_and(|id| page.records.iter().any(|r| r.device_id == id))
             || page.next_cursor.is_empty()
             || page.next_cursor.len() > 4096
@@ -1256,7 +1278,7 @@ async fn download_pages<T: Transport>(
             exclude_device_id.is_some() || (can_filter && !more),
         ))? else { return Err("sync_protocol_invalid".into()) };
         let filtered = exclude_device_id.is_some() || h.supports_deletion() || count < returned;
-        counts.saved(count, devices, filtered, more, metrics);
+        counts.saved(count, devices, filtered, more, metrics, limit);
         downloaded.0 += count;
         downloaded.1 += 1;
         progress(ExchangeProgress::Downloading {

@@ -57,6 +57,59 @@ fn batches_report_confirmed_uploads_and_saved_pages_excluding_devices() {
 }
 
 #[test]
+fn escaped_records_split_upload_by_bytes_and_keep_the_unacknowledged_tail() {
+    let center = Center::filtering();
+    center.info.borrow_mut().capabilities.push(LARGE_DOWNLOAD_PAGES.into());
+    let mut store = memory();
+    for i in 0..MAX_RECORDS {
+        let r = store::Record::Session {
+            session_id: format!("{i:04}{}", "\"".repeat(508)),
+            forked_from_id: Some("\\".repeat(512)),
+            created_at: Some(i as i64),
+        };
+        store.db.execute(
+            "INSERT INTO local_records VALUES (?1,?2)",
+            params![r.id(), serde_json::to_string(&r).unwrap()],
+        ).unwrap();
+    }
+    let mut batches = vec![];
+    let (result, _) = observed(&center, &mut store, |s, action| {
+        if let DbAction::Ack(items) = &action {
+            batches.push(items.len());
+        }
+        apply(s, action)
+    });
+    result.unwrap();
+    assert_eq!(batches.len(), 2);
+    assert_eq!(batches.iter().sum::<usize>(), MAX_RECORDS);
+    assert_eq!(center.records.borrow().len(), MAX_RECORDS);
+    assert_eq!(store.pending_count("p").unwrap(), 0);
+}
+
+#[test]
+fn large_usage_page_resumes_at_the_last_commit_even_after_downgrade() {
+    let center = Center::filtering();
+    let mut writer = memory();
+    add(&writer, 3200);
+    run(&center, &mut writer).unwrap();
+    center.info.borrow_mut().capabilities.push(LARGE_DOWNLOAD_PAGES.into());
+    let mut reader = memory();
+    *center.fail_page.borrow_mut() = true;
+    let (result, events) = observed(&center, &mut reader, apply);
+    assert_eq!(result.unwrap_err(), "sync_network");
+    assert_eq!(reader.cursor("p").unwrap().as_deref(), Some("page:2500:3201"));
+    assert!(matches!(events.last(), Some(ExchangeProgress::Downloading {
+        records: 2499,
+        counts: DownloadProgress { pages: 1, processed: 2500, total: Some(3201), .. }, ..
+    })));
+    center.info.borrow_mut().capabilities.retain(|c| c != LARGE_DOWNLOAD_PAGES);
+    let (result, _) = observed(&center, &mut reader, apply);
+    result.unwrap();
+    assert_eq!(reader.records("p").unwrap().len(), 3200);
+    assert_eq!(reader.pending_count("p").unwrap(), 0);
+}
+
+#[test]
 fn lost_ack_or_local_ack_failure_never_reports_uploaded_records() {
     for lose_response in [true, false] {
         let center = Center::filtering();
@@ -198,6 +251,29 @@ fn new_local_records_expand_this_rounds_denominator() {
 }
 
 #[test]
+fn a_full_batch_of_new_records_does_not_report_an_early_finish() {
+    let center = Center::filtering();
+    let mut s = memory();
+    add(&s, 503);
+    let mut expanded = false;
+    let (result, events) = observed(&center, &mut s, |s, action| {
+        let ack = matches!(&action, DbAction::Ack(_));
+        let reply = apply(s, action)?;
+        if ack && !expanded {
+            add_range(s, 503..1605);
+            expanded = true;
+        }
+        Ok(reply)
+    });
+    result.unwrap();
+    assert!(events.contains(&ExchangeProgress::Uploading { uploaded: 500, total: 1605 }));
+    assert!(!events.iter().any(|e| matches!(e,
+        ExchangeProgress::Uploading { uploaded, total } if uploaded == total && *uploaded < 1605
+    )));
+    assert_eq!(center.uploaded_records.get(), 1605);
+}
+
+#[test]
 fn terminal_counts_survive_and_old_rounds_cannot_overwrite_new_progress() {
     let mut r = Runtime::default();
     let old = r.begin_progress();
@@ -297,7 +373,7 @@ impl Transport for SamplePages {
         cursor: Option<&str>,
     ) -> Result<PerformancePage> {
         let start = cursor.unwrap_or("0").parse::<usize>().unwrap();
-        let end = (start + MAX_RECORDS).min(1203);
+        let end = (start + h.page_limit(STREAM_PAGE)).min(1203);
         let samples = (start..end)
             .map(|i| SourcedSample {
                 device_id: "a".repeat(32),
@@ -318,6 +394,23 @@ impl Transport for SamplePages {
             }),
         })
     }
+}
+
+#[test]
+fn large_performance_page_preserves_the_verified_progress_total() {
+    let mut h = Center::new().info.into_inner();
+    h.capabilities.push(LARGE_DOWNLOAD_PAGES.into());
+    let mut store = memory();
+    store.prepare_profile("p", &h.space_id, &h.epoch).unwrap();
+    let mut events = vec![];
+    tauri::async_runtime::block_on(exchange_performance(
+        &SamplePages, &h, PerformanceStream::ModelOutput, &"b".repeat(32),
+        &mut |action| apply(&mut store, action),
+        &mut |event| { events.push(event); Ok(()) },
+    )).unwrap();
+    assert!(matches!(events.last(), Some(ExchangeProgress::StreamDownload {
+        counts: DownloadProgress { received: 1203, pages: 1, processed: 1203, total: Some(1203) }, ..
+    })));
 }
 
 #[test]
@@ -420,7 +513,7 @@ fn invalid_or_missing_progress_hints_preserve_records_and_pages() {
         }),
     ] {
         let mut counts = DownloadProgress::default();
-        counts.saved(500, 0, false, true, first);
+        counts.saved(500, 0, false, true, first, MAX_RECORDS);
         counts.saved(
             1,
             0,
@@ -430,6 +523,7 @@ fn invalid_or_missing_progress_hints_preserve_records_and_pages() {
                 processed: 1,
                 remaining: 0,
             }),
+            MAX_RECORDS,
         );
         assert_eq!(
             (counts.received, counts.pages, counts.total),
@@ -446,6 +540,7 @@ fn invalid_or_missing_progress_hints_preserve_records_and_pages() {
             processed: 500,
             remaining: 2,
         }),
+        MAX_RECORDS,
     );
     counts.saved(
         1,
@@ -456,6 +551,7 @@ fn invalid_or_missing_progress_hints_preserve_records_and_pages() {
             processed: 1,
             remaining: 0,
         }),
+        MAX_RECORDS,
     );
     assert_eq!(
         (counts.received, counts.pages, counts.total),
